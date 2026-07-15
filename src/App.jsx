@@ -135,6 +135,12 @@ function App() {
           dụng gộp toàn bộ kết quả thành một file Excel. Mọi xử lý diễn ra ngay trên
           trình duyệt của bạn, không có ảnh hay dữ liệu nào được gửi lên máy chủ.
         </p>
+        <p style="text-align: center; font-size: 12px; color: #888888; padding: 15px 0; font-family: sans-serif;">
+          Designed by 
+          <a href="mailto:mrchaunh@gmail.com" style="color: #888888; text-decoration: none;" onmouseover="this.style.textDecoration='underline'" onmouseout="this.style.textDecoration='none'">
+            zhuge
+          </a>
+        </p>
       </header>
 
       <div className="mode-tabs">
