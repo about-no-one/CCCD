@@ -4,16 +4,14 @@ import { parseCCCDText } from './lib/parseCCCD'
 import { playBeep } from './lib/beep'
 import { getQRBarcodeDetector } from './lib/barcodeDetector'
 
-// Khoảng cách tối thiểu giữa hai lần giải mã. 160ms (~6 lần/giây) là đủ nhanh.
-const SCAN_INTERVAL_MS = 160
+// Tần suất quét: 150ms một lần giúp nhận diện cực nhạy mà không quá tải
+const SCAN_INTERVAL_MS = 150
 
-// Tăng lên 1600px để giữ nguyên các chi tiết cực nhỏ của mã QR khi đưa camera ra xa.
-const SCAN_MAX_DIMENSION = 1600
+// Kích thước vùng quét tâm khi fallback bằng jsQR (1:1 pixel hoàn hảo, không nhòe)
+const FALLBACK_CROP_SIZE = 800
 
-// Khi một thẻ vẫn còn trong khung hình, tránh xử lý lại cùng một mã liên tục.
+// Tránh quét trùng lặp một thẻ liên tục
 const DUPLICATE_COOLDOWN_MS = 2500
-
-// Số dòng nhật ký debug giữ lại để người dùng đối chiếu khi gặp sự cố.
 const MAX_DEBUG_LOG = 4
 
 function CameraScanner({ active, onDetect }) {
@@ -76,56 +74,54 @@ function CameraScanner({ active, onDetect }) {
     [onDetect, showToast],
   )
 
-  // CHỈ CẮT VÀ QUÉT VÙNG TRUNG TÂM (60%):
-  // Giúp thuật toán jsQR chỉ tập trung xử lý vùng viewfinder chính diện,
-  // giữ lại mật độ điểm ảnh (mật độ chi tiết) siêu cao cho QR nhỏ mà không làm đơ CPU.
+  // PHƯƠNG ÁN DỰ PHÒNG (jsQR): Cắt chính xác vùng pixel 1:1 ở trung tâm.
+  // Tuyệt đối không scale ảnh lên hay xuống để giữ nguyên độ sắc nét gốc của cảm biến camera.
   const decodeWithJsQR = useCallback(() => {
     const video = videoRef.current
     if (!video || video.readyState < 2 || !video.videoWidth) return
 
-    // Crop box chiếm 60% khung hình tại chính giữa camera
-    const cropBoxRatio = 0.6
-    const sw = video.videoWidth * cropBoxRatio
-    const sh = video.videoHeight * cropBoxRatio
-    const sx = (video.videoWidth - sw) / 2
-    const sy = (video.videoHeight - sh) / 2
-
-    // Quy đổi tỉ lệ scale dựa trên vùng đã crop thay vì toàn bộ ảnh gốc
-    const scale = Math.min(1, SCAN_MAX_DIMENSION / Math.max(sw, sh))
-    const targetWidth = Math.round(sw * scale)
-    const targetHeight = Math.round(sh * scale)
-    if (!targetWidth || !targetHeight) return
+    // Lấy vùng vuông ở tâm camera, giới hạn tối đa bằng FALLBACK_CROP_SIZE
+    const size = Math.min(video.videoWidth, video.videoHeight, FALLBACK_CROP_SIZE)
+    const sx = (video.videoWidth - size) / 2
+    const sy = (video.videoHeight - size) / 2
 
     const canvas = canvasRef.current
-    canvas.width = targetWidth
-    canvas.height = targetHeight
+    canvas.width = size
+    canvas.height = size
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
-    // Chỉ vẽ vùng camera trung tâm lên Canvas
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
-    const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
+    // Vẽ đúng tỷ lệ 1:1 không co giãn
+    ctx.drawImage(video, sx, sy, size, size, 0, 0, size, size)
+    const imageData = ctx.getImageData(0, 0, size, size)
 
-    const code = jsQR(imageData.data, targetWidth, targetHeight, { inversionAttempts: 'attemptBoth' })
+    const code = jsQR(imageData.data, size, size, { inversionAttempts: 'attemptBoth' })
     if (code) handleRawText(code.data)
   }, [handleRawText])
 
+  // HÀM QUÉT CHÍNH: Ưu tiên tuyệt đối BarcodeDetector gốc của hệ điều hành (Hardware-accelerated)
   const decodeOnce = useCallback(async () => {
     if (busyRef.current) return
     busyRef.current = true
     try {
       const video = videoRef.current
-      if (detectorRef.current && video && video.readyState >= 2) {
+      if (!video || video.readyState < 2) return
+
+      if (detectorRef.current) {
+        // NATIVE ENGINE: Chạy bằng phần cứng, cực nhạy, quét trực tiếp trên toàn bộ khung hình video
         try {
           const barcodes = await detectorRef.current.detect(video)
           if (barcodes.length > 0) {
             handleRawText(barcodes[0].rawValue)
             return
           }
-        } catch {
-          // Nếu BarcodeDetector lỗi bất thường, tự động rơi xuống dùng jsQR
+        } catch (err) {
+          console.warn('Native detector error, falling back to jsQR', err)
+          decodeWithJsQR()
         }
+      } else {
+        // FALLBACK ENGINE: Sử dụng jsQR khi không có API gốc (như iOS cũ)
+        decodeWithJsQR()
       }
-      decodeWithJsQR()
     } finally {
       busyRef.current = false
     }
@@ -169,9 +165,10 @@ function CameraScanner({ active, onDetect }) {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
-          // Thử cấu hình lên tới chất lượng 4K (hoặc 2K) nếu camera thiết bị hỗ trợ
-          width: { ideal: 3840, max: 4096 },
-          height: { ideal: 2160, max: 2160 },
+          // Cấu hình chuẩn Full HD thực tế, đảm bảo 30fps cực kỳ mượt mà, không bị trễ
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30, min: 24 },
         },
         audio: false,
       })
@@ -187,17 +184,9 @@ function CameraScanner({ active, onDetect }) {
 
       const advancedConstraints = []
 
-      // 1. Tự động lấy nét liên tục (autofocus)
+      // Kích hoạt lấy nét liên tục (Continuous Autofocus) giúp camera luôn sắc nét
       if (capabilities.focusMode?.includes('continuous')) {
         advancedConstraints.push({ focusMode: 'continuous' })
-      }
-
-      // 2. Tự động bật Zoom quang/số lên 1.5x mặc định để tự động phóng to QR nhỏ từ xa
-      if (capabilities.zoom) {
-        const minZoom = capabilities.zoom.min || 1
-        const maxZoom = capabilities.zoom.max || 1
-        const idealZoom = Math.min(maxZoom, minZoom * 1.5)
-        advancedConstraints.push({ zoom: idealZoom })
       }
 
       if (advancedConstraints.length > 0) {
@@ -286,7 +275,7 @@ function CameraScanner({ active, onDetect }) {
         Lia camera lướt qua khu vực có mã QR — không cần canh giữa khung hình, hệ thống quét
         toàn bộ khung hình liên tục.
         {status === 'running' && (
-          <span className="engine-badge"> · Bộ giải mã: {engine === 'native' ? 'gốc trình duyệt' : 'jsQR'}</span>
+          <span className="engine-badge"> · Bộ giải mã: {engine === 'native' ? 'gốc trình duyệt (Siêu nhạy)' : 'jsQR (Cơ bản)'}</span>
         )}
       </p>
 
