@@ -4,18 +4,16 @@ import { parseCCCDText } from './lib/parseCCCD'
 import { playBeep } from './lib/beep'
 import { getQRBarcodeDetector } from './lib/barcodeDetector'
 
-// Khoảng cách tối thiểu giữa hai lần giải mã. 160ms (~6 lần/giây) là đủ
-// nhanh để bắt được mã ngay khi lướt camera qua, mà vẫn còn thời gian cho
-// mỗi lần giải mã.
+// Khoảng cách tối thiểu giữa hai lần giải mã. 160ms (~6 lần/giây) là đủ nhanh.
 const SCAN_INTERVAL_MS = 160
-// Độ phân giải khung hình dùng để giải mã bằng jsQR (phương án dự phòng khi
-// trình duyệt không có BarcodeDetector gốc). QR trên CCCD khá nhỏ so với
-// toàn khung hình camera — tăng lên đây giúp nhận cả QR nhỏ/xa.
-const SCAN_MAX_DIMENSION = 1000
+
+// Tăng lên 1600px để giữ nguyên các chi tiết cực nhỏ của mã QR khi đưa camera ra xa.
+const SCAN_MAX_DIMENSION = 1600
+
 // Khi một thẻ vẫn còn trong khung hình, tránh xử lý lại cùng một mã liên tục.
 const DUPLICATE_COOLDOWN_MS = 2500
-// Số dòng nhật ký debug (nội dung quét được nhưng không khớp định dạng CCCD)
-// giữ lại để người dùng có thể xem và đối chiếu khi gặp sự cố.
+
+// Số dòng nhật ký debug giữ lại để người dùng đối chiếu khi gặp sự cố.
 const MAX_DEBUG_LOG = 4
 
 function CameraScanner({ active, onDetect }) {
@@ -37,7 +35,7 @@ function CameraScanner({ active, onDetect }) {
   const [toast, setToast] = useState(null)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
-  const [engine, setEngine] = useState('jsqr') // 'native' | 'jsqr' — hiện để người dùng biết đang dùng cơ chế nào
+  const [engine, setEngine] = useState('jsqr') // 'native' | 'jsqr'
   const [debugLog, setDebugLog] = useState([])
   const [showDebug, setShowDebug] = useState(false)
 
@@ -78,26 +76,35 @@ function CameraScanner({ active, onDetect }) {
     [onDetect, showToast],
   )
 
-  // Giải mã bằng jsQR trên canvas — dùng khi trình duyệt không có
-  // BarcodeDetector gốc, hoặc BarcodeDetector không tìm thấy mã nào.
+  // CHỈ CẮT VÀ QUÉT VÙNG TRUNG TÂM (60%):
+  // Giúp thuật toán jsQR chỉ tập trung xử lý vùng viewfinder chính diện,
+  // giữ lại mật độ điểm ảnh (mật độ chi tiết) siêu cao cho QR nhỏ mà không làm đơ CPU.
   const decodeWithJsQR = useCallback(() => {
     const video = videoRef.current
     if (!video || video.readyState < 2 || !video.videoWidth) return
 
-    const scale = Math.min(1, SCAN_MAX_DIMENSION / Math.max(video.videoWidth, video.videoHeight))
-    const targetWidth = Math.round(video.videoWidth * scale)
-    const targetHeight = Math.round(video.videoHeight * scale)
+    // Crop box chiếm 60% khung hình tại chính giữa camera
+    const cropBoxRatio = 0.6
+    const sw = video.videoWidth * cropBoxRatio
+    const sh = video.videoHeight * cropBoxRatio
+    const sx = (video.videoWidth - sw) / 2
+    const sy = (video.videoHeight - sh) / 2
+
+    // Quy đổi tỉ lệ scale dựa trên vùng đã crop thay vì toàn bộ ảnh gốc
+    const scale = Math.min(1, SCAN_MAX_DIMENSION / Math.max(sw, sh))
+    const targetWidth = Math.round(sw * scale)
+    const targetHeight = Math.round(sh * scale)
     if (!targetWidth || !targetHeight) return
 
     const canvas = canvasRef.current
     canvas.width = targetWidth
     canvas.height = targetHeight
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    ctx.drawImage(video, 0, 0, targetWidth, targetHeight)
+
+    // Chỉ vẽ vùng camera trung tâm lên Canvas
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight)
     const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
 
-    // 'attemptBoth' thử cả ảnh gốc lẫn ảnh đảo màu — bắt được nhiều mã QR
-    // hơn trong điều kiện ánh sáng/độ tương phản khác nhau.
     const code = jsQR(imageData.data, targetWidth, targetHeight, { inversionAttempts: 'attemptBoth' })
     if (code) handleRawText(code.data)
   }, [handleRawText])
@@ -115,7 +122,7 @@ function CameraScanner({ active, onDetect }) {
             return
           }
         } catch {
-          // Nếu BarcodeDetector lỗi bất thường (hiếm), rơi xuống dùng jsQR.
+          // Nếu BarcodeDetector lỗi bất thường, tự động rơi xuống dùng jsQR
         }
       }
       decodeWithJsQR()
@@ -124,10 +131,6 @@ function CameraScanner({ active, onDetect }) {
     }
   }, [decodeWithJsQR, handleRawText])
 
-  // Vòng lặp quét bám theo requestAnimationFrame thay vì setInterval: chỉ
-  // giải mã khi đã đủ SCAN_INTERVAL_MS trôi qua, và không bao giờ xếp
-  // chồng nhiều lần giải mã (nhờ busyRef) nếu một lượt xử lý chậm hơn dự
-  // kiến — tránh hiện tượng camera bị "đơ" hay quét dồn khi máy yếu.
   const loop = useCallback(
     (timestamp) => {
       if (!runningRef.current) return
@@ -166,10 +169,9 @@ function CameraScanner({ active, onDetect }) {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
-          // Yêu cầu độ phân giải cao hơn từ camera — chi tiết gốc càng
-          // nhiều, mã QR nhỏ càng có cơ hội được đọc ra sau khi giải mã.
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          // Thử cấu hình lên tới chất lượng 4K (hoặc 2K) nếu camera thiết bị hỗ trợ
+          width: { ideal: 3840, max: 4096 },
+          height: { ideal: 2160, max: 2160 },
         },
         audio: false,
       })
@@ -183,12 +185,25 @@ function CameraScanner({ active, onDetect }) {
       trackRef.current = track
       const capabilities = track.getCapabilities?.() || {}
 
-      // Lấy nét liên tục giúp QR luôn rõ nét kể cả khi lia camera qua lại
-      // liên tục — thiếu autofocus là nguyên nhân phổ biến khiến QR nhỏ
-      // không đọc được dù đã ở trong khung hình.
+      const advancedConstraints = []
+
+      // 1. Tự động lấy nét liên tục (autofocus)
       if (capabilities.focusMode?.includes('continuous')) {
-        track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {})
+        advancedConstraints.push({ focusMode: 'continuous' })
       }
+
+      // 2. Tự động bật Zoom quang/số lên 1.5x mặc định để tự động phóng to QR nhỏ từ xa
+      if (capabilities.zoom) {
+        const minZoom = capabilities.zoom.min || 1
+        const maxZoom = capabilities.zoom.max || 1
+        const idealZoom = Math.min(maxZoom, minZoom * 1.5)
+        advancedConstraints.push({ zoom: idealZoom })
+      }
+
+      if (advancedConstraints.length > 0) {
+        track.applyConstraints({ advanced: advancedConstraints }).catch(() => {})
+      }
+
       setTorchSupported(Boolean(capabilities.torch))
 
       setStatus('running')
@@ -212,8 +227,6 @@ function CameraScanner({ active, onDetect }) {
       stop()
     }
     return stop
-    // start/stop đổi theo facingMode và active — cố tình không đưa start/stop
-    // vào deps để tránh vòng lặp khởi động lại không cần thiết.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, facingMode])
 
@@ -299,5 +312,3 @@ function CameraScanner({ active, onDetect }) {
 }
 
 export default CameraScanner
-
-
