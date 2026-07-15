@@ -47,6 +47,11 @@ File kết quả nằm trong thư mục `dist/`.
 2. Đưa mã QR trên mặt sau CCCD vào giữa khung vuông. Khi quét được, ứng
    dụng tự động thêm người đó vào danh sách, rung nhẹ và phát tiếng "bíp"
    xác nhận (giống quét QR chuyển khoản ngân hàng).
+   - Không cần canh giữa chính xác: hệ thống giải mã toàn bộ khung hình ở
+     độ phân giải cao (không chỉ vùng trong khung vuông), nên chỉ cần lia
+     camera lướt qua khu vực có QR là bắt được, kể cả khi QR khá nhỏ.
+   - Nếu thiết bị hỗ trợ, có thể bấm **Bật đèn flash** khi ánh sáng yếu, và
+     **Đổi camera** nếu cần dùng camera trước.
 3. Nếu quét lại đúng thẻ vừa thêm, ứng dụng nhận biết trùng và báo "đã có
    trong danh sách" thay vì thêm trùng lặp.
 4. Cứ tiếp tục quét cho từng người — danh sách hiện ngay bên dưới, có thể
