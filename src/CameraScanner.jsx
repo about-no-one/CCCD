@@ -4,11 +4,8 @@ import { parseCCCDText } from './lib/parseCCCD'
 import { playBeep } from './lib/beep'
 import { getQRBarcodeDetector } from './lib/barcodeDetector'
 
-// Tần suất quét: 150ms một lần giúp nhận diện cực nhạy mà không quá tải
-const SCAN_INTERVAL_MS = 150
-
-// Kích thước vùng quét tâm khi fallback bằng jsQR (1:1 pixel hoàn hảo, không nhòe)
-const FALLBACK_CROP_SIZE = 800
+// Tần suất quét phù hợp cho ảnh Full HD không bị trễ
+const SCAN_INTERVAL_MS = 180
 
 // Tránh quét trùng lặp một thẻ liên tục
 const DUPLICATE_COOLDOWN_MS = 2500
@@ -74,31 +71,31 @@ function CameraScanner({ active, onDetect }) {
     [onDetect, showToast],
   )
 
-  // PHƯƠNG ÁN DỰ PHÒNG (jsQR): Cắt chính xác vùng pixel 1:1 ở trung tâm.
-  // Tuyệt đối không scale ảnh lên hay xuống để giữ nguyên độ sắc nét gốc của cảm biến camera.
+  // PHƯƠNG ÁN DỰ PHÒNG: Quét TOÀN BỘ khung hình gốc ở độ phân giải Full HD (1920x1080)
+  // Tuyệt đối không crop, không scale down để giữ nguyên vẹn từng pixel của mã QR siêu nhỏ từ xa.
   const decodeWithJsQR = useCallback(() => {
     const video = videoRef.current
     if (!video || video.readyState < 2 || !video.videoWidth) return
 
-    // Lấy vùng vuông ở tâm camera, giới hạn tối đa bằng FALLBACK_CROP_SIZE
-    const size = Math.min(video.videoWidth, video.videoHeight, FALLBACK_CROP_SIZE)
-    const sx = (video.videoWidth - size) / 2
-    const sy = (video.videoHeight - size) / 2
+    const targetWidth = video.videoWidth
+    const targetHeight = video.videoHeight
 
     const canvas = canvasRef.current
-    canvas.width = size
-    canvas.height = size
+    canvas.width = targetWidth
+    canvas.height = targetHeight
+    
     const ctx = canvas.getContext('2d', { willReadFrequently: true })
 
-    // Vẽ đúng tỷ lệ 1:1 không co giãn
-    ctx.drawImage(video, sx, sy, size, size, 0, 0, size, size)
-    const imageData = ctx.getImageData(0, 0, size, size)
+    // Vẽ toàn bộ 100% khung hình camera nguyên bản, không co giãn
+    ctx.drawImage(video, 0, 0, targetWidth, targetHeight)
+    const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
 
-    const code = jsQR(imageData.data, size, size, { inversionAttempts: 'attemptBoth' })
+    // jsQR sẽ quét toàn bộ ma trận điểm ảnh sắc nét nhất có thể
+    const code = jsQR(imageData.data, targetWidth, targetHeight, { inversionAttempts: 'attemptBoth' })
     if (code) handleRawText(code.data)
   }, [handleRawText])
 
-  // HÀM QUÉT CHÍNH: Ưu tiên tuyệt đối BarcodeDetector gốc của hệ điều hành (Hardware-accelerated)
+  // QUÉT CHÍNH: Quét toàn bộ khung hình video bằng phần cứng (nếu hỗ trợ) hoặc jsQR Full Frame
   const decodeOnce = useCallback(async () => {
     if (busyRef.current) return
     busyRef.current = true
@@ -107,8 +104,8 @@ function CameraScanner({ active, onDetect }) {
       if (!video || video.readyState < 2) return
 
       if (detectorRef.current) {
-        // NATIVE ENGINE: Chạy bằng phần cứng, cực nhạy, quét trực tiếp trên toàn bộ khung hình video
         try {
+          // Native BarcodeDetector quét trực tiếp luồng GPU cực nhanh trên toàn màn hình
           const barcodes = await detectorRef.current.detect(video)
           if (barcodes.length > 0) {
             handleRawText(barcodes[0].rawValue)
@@ -116,13 +113,12 @@ function CameraScanner({ active, onDetect }) {
           }
         } catch (err) {
           console.warn('Native detector error, falling back to jsQR', err)
-          decodeWithJsQR()
         }
-      } else {
-        // FALLBACK ENGINE: Sử dụng jsQR khi không có API gốc (như iOS cũ)
-        decodeWithJsQR()
       }
-    } finally {
+      
+      // Nếu native không tìm thấy hoặc không hỗ trợ, chuyển sang jsQR quét toàn khung hình gốc
+      decodeWithJsQR()
+    } {
       busyRef.current = false
     }
   }, [decodeWithJsQR, handleRawText])
@@ -165,10 +161,10 @@ function CameraScanner({ active, onDetect }) {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
-          // Cấu hình chuẩn Full HD thực tế, đảm bảo 30fps cực kỳ mượt mà, không bị trễ
+          // Yêu cầu Full HD chuẩn 1080p sắc nét, mượt mà ở tốc độ 30fps thực tế
           width: { ideal: 1920 },
           height: { ideal: 1080 },
-          frameRate: { ideal: 30, min: 24 },
+          frameRate: { ideal: 30 },
         },
         audio: false,
       })
@@ -184,7 +180,7 @@ function CameraScanner({ active, onDetect }) {
 
       const advancedConstraints = []
 
-      // Kích hoạt lấy nét liên tục (Continuous Autofocus) giúp camera luôn sắc nét
+      // Bật lấy nét liên tục (Continuous Autofocus) - yếu tố quyết định để chống nhòe khi di chuyển thẻ
       if (capabilities.focusMode?.includes('continuous')) {
         advancedConstraints.push({ focusMode: 'continuous' })
       }
@@ -243,6 +239,7 @@ function CameraScanner({ active, onDetect }) {
           muted
           playsInline
         />
+        {/* Khung viền chỉ đóng vai trò trang trí giao diện trực quan cho người dùng */}
         <div className="viewfinder-frame">
           <span className="corner tl" />
           <span className="corner tr" />
@@ -272,10 +269,9 @@ function CameraScanner({ active, onDetect }) {
         )}
       </div>
       <p className="camera-hint">
-        Lia camera lướt qua khu vực có mã QR — không cần canh giữa khung hình, hệ thống quét
-        toàn bộ khung hình liên tục.
+        Giữ thẻ ở khoảng cách vừa phải để camera lấy nét rõ nhất. Hệ thống tự động quét toàn màn hình.
         {status === 'running' && (
-          <span className="engine-badge"> · Bộ giải mã: {engine === 'native' ? 'gốc trình duyệt (Siêu nhạy)' : 'jsQR (Cơ bản)'}</span>
+          <span className="engine-badge"> · Trạng thái: Sẵn sàng quét toàn màn hình</span>
         )}
       </p>
 
