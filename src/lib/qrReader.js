@@ -1,8 +1,9 @@
 import jsQR from 'jsqr'
+import { getQRBarcodeDetector } from './barcodeDetector'
 
-// Kích thước tối đa (cạnh dài nhất) đưa vào canvas trước khi giải mã.
-// Ảnh chụp từ điện thoại thường rất lớn; giảm kích thước giúp giải mã
-// nhanh hơn nhiều mà không ảnh hưởng khả năng đọc QR.
+// Kích thước tối đa (cạnh dài nhất) đưa vào canvas trước khi giải mã bằng
+// jsQR (phương án dự phòng). Ảnh chụp từ điện thoại thường rất lớn; giảm
+// kích thước giúp giải mã nhanh hơn nhiều mà không ảnh hưởng khả năng đọc QR.
 const MAX_DIMENSION = 1800
 
 function loadImage(file) {
@@ -21,10 +22,22 @@ function loadImage(file) {
 /**
  * Giải mã QR code từ một file ảnh.
  * Trả về chuỗi nội dung QR, hoặc null nếu không tìm thấy QR nào trong ảnh.
+ * Ưu tiên dùng BarcodeDetector gốc của trình duyệt (nhạy hơn), nếu không hỗ
+ * trợ hoặc không tìm thấy mã thì thử lại bằng jsQR.
  */
 export async function decodeQRFromFile(file) {
   const { img, url } = await loadImage(file)
   try {
+    const detector = await getQRBarcodeDetector()
+    if (detector) {
+      try {
+        const barcodes = await detector.detect(img)
+        if (barcodes.length > 0) return barcodes[0].rawValue
+      } catch {
+        // Rơi xuống dùng jsQR bên dưới nếu BarcodeDetector gặp lỗi với ảnh này.
+      }
+    }
+
     let { naturalWidth: width, naturalHeight: height } = img
     if (!width || !height) {
       throw new Error('Ảnh không có kích thước hợp lệ')

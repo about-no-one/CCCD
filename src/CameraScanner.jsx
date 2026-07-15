@@ -2,18 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import jsQR from 'jsqr'
 import { parseCCCDText } from './lib/parseCCCD'
 import { playBeep } from './lib/beep'
+import { getQRBarcodeDetector } from './lib/barcodeDetector'
 
 // Khoảng cách tối thiểu giữa hai lần giải mã. 160ms (~6 lần/giây) là đủ
 // nhanh để bắt được mã ngay khi lướt camera qua, mà vẫn còn thời gian cho
-// mỗi lần giải mã ở độ phân giải cao hơn bên dưới.
+// mỗi lần giải mã.
 const SCAN_INTERVAL_MS = 160
-// Độ phân giải khung hình dùng để giải mã (cạnh dài nhất, tính bằng px).
-// QR trên CCCD khá nhỏ so với toàn khung hình camera — 480px như bản cũ
-// làm mỗi ô QR chỉ còn 1-2px nên rất dễ đọc trượt. Tăng lên ở đây giúp
-// nhận cả QR nhỏ/xa mà không cần lia camera lại gần hay canh giữa khung.
+// Độ phân giải khung hình dùng để giải mã bằng jsQR (phương án dự phòng khi
+// trình duyệt không có BarcodeDetector gốc). QR trên CCCD khá nhỏ so với
+// toàn khung hình camera — tăng lên đây giúp nhận cả QR nhỏ/xa.
 const SCAN_MAX_DIMENSION = 1000
 // Khi một thẻ vẫn còn trong khung hình, tránh xử lý lại cùng một mã liên tục.
 const DUPLICATE_COOLDOWN_MS = 2500
+// Số dòng nhật ký debug (nội dung quét được nhưng không khớp định dạng CCCD)
+// giữ lại để người dùng có thể xem và đối chiếu khi gặp sự cố.
+const MAX_DEBUG_LOG = 4
 
 function CameraScanner({ active, onDetect }) {
   const videoRef = useRef(null)
@@ -23,8 +26,10 @@ function CameraScanner({ active, onDetect }) {
   const rafRef = useRef(null)
   const lastTickTimeRef = useRef(0)
   const runningRef = useRef(false)
+  const busyRef = useRef(false)
   const lastCodeRef = useRef({ text: '', time: 0 })
   const toastTimerRef = useRef(null)
+  const detectorRef = useRef(null)
 
   const [status, setStatus] = useState('idle') // idle | starting | running | error
   const [errorMsg, setErrorMsg] = useState('')
@@ -32,6 +37,9 @@ function CameraScanner({ active, onDetect }) {
   const [toast, setToast] = useState(null)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
+  const [engine, setEngine] = useState('jsqr') // 'native' | 'jsqr' — hiện để người dùng biết đang dùng cơ chế nào
+  const [debugLog, setDebugLog] = useState([])
+  const [showDebug, setShowDebug] = useState(false)
 
   if (!canvasRef.current) {
     canvasRef.current = document.createElement('canvas')
@@ -43,7 +51,36 @@ function CameraScanner({ active, onDetect }) {
     toastTimerRef.current = setTimeout(() => setToast(null), 1600)
   }, [])
 
-  const decodeOnce = useCallback(() => {
+  const handleRawText = useCallback(
+    (rawText) => {
+      const now = Date.now()
+      if (rawText === lastCodeRef.current.text && now - lastCodeRef.current.time < DUPLICATE_COOLDOWN_MS) {
+        return
+      }
+      lastCodeRef.current = { text: rawText, time: now }
+
+      const parsed = parseCCCDText(rawText)
+      if (!parsed) {
+        showToast('Mã QR quét được không đúng định dạng CCCD', 'warn')
+        setDebugLog((prev) => [{ time: new Date(), text: rawText }, ...prev].slice(0, MAX_DEBUG_LOG))
+        return
+      }
+
+      const result = onDetect(parsed)
+      if (result?.added) {
+        playBeep()
+        if (navigator.vibrate) navigator.vibrate(80)
+        showToast(`Đã thêm: ${parsed.hoTen || 'không rõ tên'}`, 'ok')
+      } else {
+        showToast(`${parsed.hoTen || 'Người này'} đã có trong danh sách`, 'warn')
+      }
+    },
+    [onDetect, showToast],
+  )
+
+  // Giải mã bằng jsQR trên canvas — dùng khi trình duyệt không có
+  // BarcodeDetector gốc, hoặc BarcodeDetector không tìm thấy mã nào.
+  const decodeWithJsQR = useCallback(() => {
     const video = videoRef.current
     if (!video || video.readyState < 2 || !video.videoWidth) return
 
@@ -60,38 +97,37 @@ function CameraScanner({ active, onDetect }) {
     const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
 
     // 'attemptBoth' thử cả ảnh gốc lẫn ảnh đảo màu — bắt được nhiều mã QR
-    // hơn trong điều kiện ánh sáng/độ tương phản khác nhau, giống cách các
-    // app quét QR thanh toán (Momo, ZaloPay...) vẫn đọc được kể cả khi mã
-    // hơi mờ hoặc bị chói sáng.
+    // hơn trong điều kiện ánh sáng/độ tương phản khác nhau.
     const code = jsQR(imageData.data, targetWidth, targetHeight, { inversionAttempts: 'attemptBoth' })
-    if (!code) return
+    if (code) handleRawText(code.data)
+  }, [handleRawText])
 
-    const now = Date.now()
-    if (code.data === lastCodeRef.current.text && now - lastCodeRef.current.time < DUPLICATE_COOLDOWN_MS) {
-      return
+  const decodeOnce = useCallback(async () => {
+    if (busyRef.current) return
+    busyRef.current = true
+    try {
+      const video = videoRef.current
+      if (detectorRef.current && video && video.readyState >= 2) {
+        try {
+          const barcodes = await detectorRef.current.detect(video)
+          if (barcodes.length > 0) {
+            handleRawText(barcodes[0].rawValue)
+            return
+          }
+        } catch {
+          // Nếu BarcodeDetector lỗi bất thường (hiếm), rơi xuống dùng jsQR.
+        }
+      }
+      decodeWithJsQR()
+    } finally {
+      busyRef.current = false
     }
-    lastCodeRef.current = { text: code.data, time: now }
-
-    const parsed = parseCCCDText(code.data)
-    if (!parsed) {
-      showToast('Không phải QR của CCCD', 'warn')
-      return
-    }
-
-    const result = onDetect(parsed)
-    if (result?.added) {
-      playBeep()
-      if (navigator.vibrate) navigator.vibrate(80)
-      showToast(`Đã thêm: ${parsed.hoTen || 'không rõ tên'}`, 'ok')
-    } else {
-      showToast(`${parsed.hoTen || 'Người này'} đã có trong danh sách`, 'warn')
-    }
-  }, [onDetect, showToast])
+  }, [decodeWithJsQR, handleRawText])
 
   // Vòng lặp quét bám theo requestAnimationFrame thay vì setInterval: chỉ
   // giải mã khi đã đủ SCAN_INTERVAL_MS trôi qua, và không bao giờ xếp
-  // chồng nhiều lần giải mã nếu một lượt xử lý chậm hơn dự kiến — tránh
-  // hiện tượng camera bị "đơ" hay quét dồn khi máy yếu.
+  // chồng nhiều lần giải mã (nhờ busyRef) nếu một lượt xử lý chậm hơn dự
+  // kiến — tránh hiện tượng camera bị "đơ" hay quét dồn khi máy yếu.
   const loop = useCallback(
     (timestamp) => {
       if (!runningRef.current) return
@@ -124,6 +160,9 @@ function CameraScanner({ active, onDetect }) {
     setErrorMsg('')
     setStatus('starting')
     try {
+      detectorRef.current = await getQRBarcodeDetector()
+      setEngine(detectorRef.current ? 'native' : 'jsqr')
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
@@ -233,10 +272,32 @@ function CameraScanner({ active, onDetect }) {
       <p className="camera-hint">
         Lia camera lướt qua khu vực có mã QR — không cần canh giữa khung hình, hệ thống quét
         toàn bộ khung hình liên tục.
+        {status === 'running' && (
+          <span className="engine-badge"> · Bộ giải mã: {engine === 'native' ? 'gốc trình duyệt' : 'jsQR'}</span>
+        )}
       </p>
+
+      {debugLog.length > 0 && (
+        <div className="debug-panel">
+          <button type="button" className="debug-toggle" onClick={() => setShowDebug((v) => !v)}>
+            {showDebug ? '▾' : '▸'} Nội dung mã vừa quét (không khớp CCCD) — {debugLog.length}
+          </button>
+          {showDebug && (
+            <ul className="debug-list">
+              {debugLog.map((entry, i) => (
+                <li key={i}>
+                  <span className="debug-time">{entry.time.toLocaleTimeString('vi-VN')}</span>
+                  <code className="debug-text">{entry.text || '(rỗng)'}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
 export default CameraScanner
+
 

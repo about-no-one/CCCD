@@ -50,6 +50,18 @@ File kết quả nằm trong thư mục `dist/`.
    - Không cần canh giữa chính xác: hệ thống giải mã toàn bộ khung hình ở
      độ phân giải cao (không chỉ vùng trong khung vuông), nên chỉ cần lia
      camera lướt qua khu vực có QR là bắt được, kể cả khi QR khá nhỏ.
+   - Ứng dụng ưu tiên dùng **BarcodeDetector** — bộ giải mã QR gốc của
+     trình duyệt/hệ điều hành (cùng cơ chế mà Google Lens, camera Android
+     hay các app quét QR thanh toán dùng), nhạy hơn hẳn thư viện JS thuần.
+     Trình duyệt nào không hỗ trợ (ví dụ Firefox, một số phiên bản Safari)
+     sẽ tự động dùng jsQR làm phương án dự phòng. Dòng chữ nhỏ dưới khung
+     camera cho biết đang dùng bộ giải mã nào.
+   - Nếu quét được một mã QR nhưng không đúng định dạng CCCD, ứng dụng báo
+     "không đúng định dạng CCCD" và lưu lại nội dung thô vào mục **"Nội
+     dung mã vừa quét"** (bấm để mở) ngay dưới khung camera — hữu ích để
+     kiểm tra xem có thực sự quét trúng mã trên thẻ hay không, hoặc để gửi
+     lại cho người phát triển đối chiếu nếu định dạng thực tế khác với dự
+     kiến.
    - Nếu thiết bị hỗ trợ, có thể bấm **Bật đèn flash** khi ánh sáng yếu, và
      **Đổi camera** nếu cần dùng camera trước.
 3. Nếu quét lại đúng thẻ vừa thêm, ứng dụng nhận biết trùng và báo "đã có
@@ -106,10 +118,12 @@ trường hoặc gặp mẫu QR có cấu trúc khác.
 ## Công nghệ sử dụng
 
 - [React](https://react.dev) + [Vite](https://vitejs.dev)
-- [jsQR](https://github.com/cozmo/jsQR) — giải mã QR code trên canvas (dùng cho
-  cả ảnh tải lên và luồng video camera trực tiếp)
-- `getUserMedia` (Web API chuẩn của trình duyệt) — mở camera thiết bị, không
-  cần thư viện ngoài
+- [jsQR](https://github.com/cozmo/jsQR) — giải mã QR code trên canvas, dùng
+  làm phương án dự phòng khi trình duyệt không hỗ trợ BarcodeDetector
+- **Shape Detection API / `BarcodeDetector`** (API chuẩn của trình duyệt,
+  không cần cài thư viện) — bộ giải mã QR gốc, ưu tiên dùng khi có hỗ trợ vì
+  nhạy hơn đáng kể với QR nhỏ hoặc mờ
+- `getUserMedia` (Web API chuẩn của trình duyệt) — mở camera thiết bị
 - [SheetJS (xlsx)](https://sheetjs.com) — tạo file Excel
 - `@vitejs/plugin-basic-ssl` — chỉ dùng khi phát triển (`npm run dev`), tạo
   HTTPS tự ký để test camera từ điện thoại trong mạng nội bộ
