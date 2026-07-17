@@ -90,6 +90,90 @@ async function tryHtml5Qrcode(file) {
   }
 }
 
+// ---------------------------------------------------------------------
+// Lớp quét "tile phóng to cục bộ" — dành riêng cho trường hợp ảnh chụp
+// nguyên tấm CCCD, trong đó vùng QR chỉ chiếm một phần rất nhỏ (vài %)
+// diện tích ảnh. QR mặt trước của CCCD 2021 vừa nhỏ về kích thước vật lý
+// vừa mã hoá nhiều dữ liệu hơn (version QR cao hơn, module dày đặc hơn),
+// nên khi quét cả tấm ảnh lớn, số pixel thực rơi vào mỗi module QR có
+// thể chỉ còn 1-2px — dưới ngưỡng cả jsQR lẫn ZXing đọc được.
+//
+// Cách xử lý: cắt ảnh gốc (độ phân giải KHÔNG đổi, không downscale)
+// thành các vùng chồng lấn quanh 4 góc + giữa (QR trên CCCD luôn nằm ở
+// một góc), rồi phóng to riêng từng vùng đó lên. Việc này không "tạo ra"
+// chi tiết mới, nhưng dồn toàn bộ ngân sách pixel của canvas vào đúng
+// khu vực có khả năng chứa QR, thay vì rải đều ra cả tấm ảnh không liên
+// quan (nền, chữ, ảnh chân dung...).
+const TILE_REGIONS = [
+  { x: 0.55, y: 0, w: 0.45, h: 0.45 }, // góc trên-phải — vị trí QR phổ biến nhất (CCCD 2021 mặt trước)
+  { x: 0, y: 0, w: 0.45, h: 0.45 }, // góc trên-trái
+  { x: 0.55, y: 0.55, w: 0.45, h: 0.45 }, // góc dưới-phải
+  { x: 0, y: 0.55, w: 0.45, h: 0.45 }, // góc dưới-trái
+  { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }, // giữa ảnh (đề phòng ảnh đã được crop sẵn quanh QR)
+]
+const TILE_UPSCALE = 3
+
+function drawTileUpscaled(img, naturalWidth, naturalHeight, region, upscale) {
+  const sx = Math.round(region.x * naturalWidth)
+  const sy = Math.round(region.y * naturalHeight)
+  const sw = Math.max(1, Math.round(region.w * naturalWidth))
+  const sh = Math.max(1, Math.round(region.h * naturalHeight))
+  const dw = Math.max(1, Math.round(sw * upscale))
+  const dh = Math.max(1, Math.round(sh * upscale))
+
+  const canvas = document.createElement('canvas')
+  canvas.width = dw
+  canvas.height = dh
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh)
+  return { canvas, imageData: ctx.getImageData(0, 0, dw, dh) }
+}
+
+function canvasToFile(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Không tạo được ảnh từ vùng cắt'))
+        return
+      }
+      resolve(new File([blob], 'tile.png', { type: 'image/png' }))
+    }, 'image/png')
+  })
+}
+
+async function tryTiledScan(img, naturalWidth, naturalHeight) {
+  for (const region of TILE_REGIONS) {
+    const { canvas, imageData } = drawTileUpscaled(img, naturalWidth, naturalHeight, region, TILE_UPSCALE)
+
+    // Thử jsQR trước (rẻ, không cần round-trip qua Blob/File).
+    let result = tryJsQR(imageData, imageData.width, imageData.height)
+    if (result) return result
+
+    const enhanced = new ImageData(
+      new Uint8ClampedArray(imageData.data),
+      imageData.width,
+      imageData.height,
+    )
+    enhanceContrast(enhanced)
+    result = tryJsQR(enhanced, enhanced.width, enhanced.height)
+    if (result) return result
+
+    // Vẫn thất bại -> đưa đúng vùng đã phóng to này qua ZXing (mạnh hơn
+    // jsQR với module mờ/nhiễu), chấp nhận chi phí round-trip Blob vì
+    // đây đã là lượt cuối cùng, chỉ chạy khi mọi phương án khác đều fail.
+    try {
+      const tileFile = await canvasToFile(canvas)
+      const text = await getFileScanner().scanFile(tileFile, false)
+      if (text) return text
+    } catch {
+      // Vùng này không có QR hoặc ZXing cũng không đọc được -> thử vùng kế.
+    }
+  }
+  return null
+}
+
 /**
  * Giải mã QR code từ một file ảnh.
  * Trả về chuỗi nội dung QR, hoặc null nếu không tìm thấy QR nào trong ảnh.
@@ -101,9 +185,11 @@ async function tryHtml5Qrcode(file) {
  *     đáng kể, xử lý tốt QR mờ, nghiêng, thiếu sáng hoặc tương phản thấp
  *     (thường gặp ở CCCD cũ hoặc ảnh chụp qua lớp nhựa phản quang).
  *  3. jsQR ở nhiều mức resize khác nhau, cả bản gốc lẫn bản đã tăng
- *     tương phản — phương án cuối cùng, gần như không bao giờ cần tới
- *     nếu bước 2 hoạt động tốt, nhưng giữ lại để không "thụt lùi" so
- *     với trước.
+ *     tương phản.
+ *  4. Quét theo "tile" (cắt vùng góc/giữa + phóng to cục bộ) — cứu các
+ *     trường hợp QR chiếm tỉ lệ rất nhỏ trong ảnh (chụp nguyên tấm thẻ
+ *     CCCD 2021 có QR mặt trước nhỏ), khi cả 3 bước trên đều không đủ
+ *     "mật độ pixel" trên vùng QR để giải mã.
  */
 export async function decodeQRFromFile(file) {
   const { img, url } = await loadImage(file)
@@ -163,6 +249,9 @@ export async function decodeQRFromFile(file) {
       const result = tryJsQR(enhanced, enhanced.width, enhanced.height)
       if (result) return result
     }
+
+    const tiledResult = await tryTiledScan(img, naturalWidth, naturalHeight)
+    if (tiledResult) return tiledResult
 
     return null
   } finally {
