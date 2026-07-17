@@ -7,18 +7,22 @@ const DUPLICATE_COOLDOWN_MS = 2500
 
 function CameraScanner({ active, onDetect }) {
   const videoRef = useRef(null)
-  const canvasRef = useRef(null) // Canvas ẩn dùng để xử lý thuật toán pixel
+  const canvasRef = useRef(null)
   const localStreamRef = useRef(null)
   const animationFrameRef = useRef(null)
   const lastScanTimeRef = useRef(0)
   const lastCodeRef = useRef({ text: '', time: 0 })
   const toastTimerRef = useRef(null)
+  
+  // Dùng Ref để scanLoop luôn đọc được cơ chế zoom mới nhất mà không bị stale closure
+  const zoomMethodRef = useRef('none') 
 
   const [status, setStatus] = useState('idle')
   const [errorMsg, setErrorMsg] = useState('')
   const [toast, setToast] = useState(null)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
+  const [zoomMethod, setZoomMethod] = useState('none') // 'hardware' | 'software' | 'none'
 
   const showToast = useCallback((message, tone = 'ok') => {
     setToast({ message, tone })
@@ -49,7 +53,7 @@ function CameraScanner({ active, onDetect }) {
     }
   }, [onDetect, showToast])
 
-  // Vòng lặp xử lý video và quét mã QR
+  // Vòng lặp xử lý quét hình ảnh nâng cao
   const scanLoop = () => {
     const video = videoRef.current
     const canvas = canvasRef.current
@@ -59,55 +63,52 @@ function CameraScanner({ active, onDetect }) {
     }
 
     const now = Date.now()
-    // Giới hạn tần suất ~10 FPS (100ms/lần) giúp iPhone không bị nghẽn main-thread, camera tự do lấy nét
-    if (now - lastScanTimeRef.current >= 100) {
+    if (now - lastScanTimeRef.current >= 90) { // ~11 FPS chuyên nghiệp
       lastScanTimeRef.current = now
 
       const ctx = canvas.getContext('2d', { willReadFrequently: true })
       const videoWidth = video.videoWidth
       const videoHeight = video.videoHeight
 
-      // 1. CẮT VÙNG TRUNG TÂM (Lấy 75% theo cạnh ngắn nhất)
-      // Giúp giữ nguyên độ sắc nét gốc 1:1 của camera, giảm diện tích tính toán thừa
-      const boxSize = Math.floor(Math.min(videoWidth, videoHeight) * 0.75)
+      // ĐỊNH HÌNH TỶ LỆ CẮT THEO CƠ CHẾ ZOOM
+      // - Nếu có Hardware Zoom: Luồng video gốc đã tự phóng to 2x -> Cắt rộng 70% vùng trung tâm.
+      // - Nếu dùng Software Zoom: Luồng video gốc ở dạng thường -> Chỉ cắt khít 35% ở tâm (tương đương thu phóng kỹ thuật số 2x)
+      const isSoftwareZoom = zoomMethodRef.current === 'software'
+      const cropRatio = isSoftwareZoom ? 0.35 : 0.70
+
+      const boxSize = Math.floor(Math.min(videoWidth, videoHeight) * cropRatio)
       const sx = (videoWidth - boxSize) / 2
       const sy = (videoHeight - boxSize) / 2
 
       canvas.width = boxSize
       canvas.height = boxSize
 
-      // Vẽ trích xuất vùng trung tâm camera vào canvas ẩn
+      // Trích xuất vùng ảnh mục tiêu
       ctx.drawImage(video, sx, sy, boxSize, boxSize, 0, 0, boxSize, boxSize)
       
       try {
         const imageData = ctx.getImageData(0, 0, boxSize, boxSize)
         const data = imageData.data
 
-        // 2. BỘ LỌC XỬ LÝ ẢNH MỜ / BẠC MÀU (Grayscale + High Contrast Thresholding)
+        // BỘ LỌC KHỬ NHÒE CHO QR BẠC MÀU
         for (let i = 0; i < data.length; i += 4) {
-          // Chuyển ảnh màu sang ảnh xám (Chuẩn BT.709)
           const gray = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]
-          
-          // Nhị phân hóa cứng (Binarization): Ép pixel xám mờ thành Đen tuyền hoặc Trắng tinh.
-          // Ngưỡng 120-130 tối ưu nhất cho các nét QR bạc màu trên nền nhựa CCCD.
+          // Ép các nét xám mờ biến thành Đen tuyền hoặc Trắng tinh để cứu dữ liệu QR bị bạc màu
           const binaryColor = gray > 128 ? 255 : 0
-
-          data[i]     = binaryColor // Red
-          data[i + 1] = binaryColor // Green
-          data[i + 2] = binaryColor // Blue
-          // data[i + 3] (Alpha) giữ nguyên
+          data[i]     = binaryColor 
+          data[i + 1] = binaryColor 
+          data[i + 2] = binaryColor 
         }
 
-        // 3. ĐIỀU HƯỚNG MẢNG PIXEL ĐÃ LÀM NÉT VÀO JSQR
         const code = jsQR(data, imageData.width, imageData.height, {
-          inversionAttempts: 'dontInvert', // Bắt buộc: Tắt tính năng đảo màu để giảm 50% tải tính toán
+          inversionAttempts: 'dontInvert',
         })
 
         if (code && code.data) {
           handleRawText(code.data)
         }
       } catch (e) {
-        console.error("Lỗi xử lý luồng ảnh quét:", e)
+        console.error("Lỗi xử lý frame:", e)
       }
     }
 
@@ -125,6 +126,8 @@ function CameraScanner({ active, onDetect }) {
     if (videoRef.current) {
       videoRef.current.srcObject = null
     }
+    zoomMethodRef.current = 'none'
+    setZoomMethod('none')
     setTorchOn(false)
     setTorchSupported(false)
     setStatus('idle')
@@ -135,12 +138,11 @@ function CameraScanner({ active, onDetect }) {
     setStatus('starting')
     setErrorMsg('')
 
-    // Cấu hình tối ưu cho camera sau điện thoại
     const constraints = {
       audio: false,
       video: {
         facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 }, // Điểm ngọt 720p sắc nét, tránh tự động kích hoạt lens góc siêu rộng gây mờ cận cảnh
+        width: { ideal: 1280 }, 
         height: { ideal: 720 },
       },
     }
@@ -151,17 +153,38 @@ function CameraScanner({ active, onDetect }) {
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream
-        // Các thuộc tính bắt buộc giúp Safari iOS không tự động mở video toàn màn hình
         videoRef.current.setAttribute('playsinline', 'true')
         videoRef.current.setAttribute('muted', 'true')
         await videoRef.current.play()
       }
 
-      // Kiểm tra thiết bị có hỗ trợ bật đèn Flash không
       const videoTrack = stream.getVideoTracks()[0]
+      let appliedHardwareZoom = false
+
       if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
         const capabilities = videoTrack.getCapabilities()
         setTorchSupported(Boolean(capabilities.torch))
+
+        // BƯỚC 1: THỬ KÍCH HOẠT HARDWARE ZOOM MẶC ĐỊNH 2X
+        if (capabilities.zoom) {
+          try {
+            const targetZoom = Math.min(2, capabilities.zoom.max || 2)
+            await videoTrack.applyConstraints({
+              advanced: [{ zoom: targetZoom }],
+            })
+            appliedHardwareZoom = true
+            zoomMethodRef.current = 'hardware'
+            setZoomMethod('hardware')
+          } catch (e) {
+            console.log("Không thể ép zoom phần cứng, chuyển sang fallback phần mềm.")
+          }
+        }
+      }
+
+      // BƯỚC 2: FALLBACK SỬ DỤNG SOFTWARE ZOOM NẾU TRÌNH DUYỆT BỊ CHẶN (Ví dụ iOS Safari cũ)
+      if (!appliedHardwareZoom) {
+        zoomMethodRef.current = 'software'
+        setZoomMethod('software')
       }
 
       setStatus('running')
@@ -169,16 +192,13 @@ function CameraScanner({ active, onDetect }) {
     } catch (err) {
       console.error(err)
       setStatus('error')
-      setErrorMsg('Không thể khởi động camera. Vui lòng kiểm tra quyền truy cập.')
+      setErrorMsg('Không thể khởi động camera. Vui lòng kiểm tra lại quyền truy cập.')
     }
   }, [handleRawText, stopCamera])
 
   useEffect(() => {
-    if (active) {
-      startCamera()
-    } else {
-      stopCamera()
-    }
+    if (active) startCamera()
+    else stopCamera()
 
     return () => stopCamera()
   }, [active, startCamera, stopCamera])
@@ -201,18 +221,26 @@ function CameraScanner({ active, onDetect }) {
 
   return (
     <div className="camera-panel">
-      <div className="viewfinder">
-        {/* Luồng camera hiển thị trực tiếp bằng thẻ video html5 chuẩn */}
+      {/* Quan trọng: Thêm overflow: 'hidden' để tránh video scale 2x bị tràn ra ngoài UI */}
+      <div className="viewfinder" style={{ overflow: 'hidden', position: 'relative' }}>
+        
+        {/* Nếu là Software Zoom, dùng CSS transform để phóng to ống kính lên 2x ngay tại tâm */}
         <video 
           ref={videoRef} 
           className="viewfinder-video-host" 
-          style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
+          style={{ 
+            width: '100%', 
+            height: '100%', 
+            objectFit: 'cover',
+            transform: zoomMethod === 'software' ? 'scale(2)' : 'none',
+            transformOrigin: 'center center',
+            transition: 'transform 0.2s ease-in-out'
+          }} 
         />
         
-        {/* Canvas ngầm xử lý nhị phân dữ liệu */}
         <canvas ref={canvasRef} style={{ display: 'none' }} />
 
-        {/* Khung ngắm ảo định hình khu vực Center Crop cho người dùng */}
+        {/* Khung ngắm ảo định hình khu vực ngắm QR */}
         <div className="viewfinder-frame">
           <span className="corner tl" />
           <span className="corner tr" />
@@ -221,7 +249,7 @@ function CameraScanner({ active, onDetect }) {
           {status === 'running' && <span className="viewfinder-scanline" />}
         </div>
 
-        {status === 'starting' && <div className="viewfinder-overlay">Đang kết nối camera…</div>}
+        {status === 'starting' && <div className="viewfinder-overlay">Đang cấu hình ống kính 2x…</div>}
         {status === 'error' && (
           <div className="viewfinder-overlay viewfinder-error">
             {errorMsg}
@@ -242,7 +270,7 @@ function CameraScanner({ active, onDetect }) {
       </div>
 
       <p className="camera-hint">
-        Đặt mã QR mặt sau CCCD vào **chính giữa khung vuông**. Giữ khoảng cách tầm 15-20cm để camera tự động lấy nét ổn định, tránh đưa quá sát gây mờ ảnh.
+        Hệ thống đã tự động kích hoạt **Zoom 2x**. Hãy để CCCD cách camera khoảng **1 gang tay (15-20cm)** để hình ảnh sắc nét nhất, tuyệt đối không đưa quá sát.
       </p>
     </div>
   )
