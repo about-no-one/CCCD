@@ -384,17 +384,33 @@ tr:last-child td {
   background: #10201a;
 }
 
-.viewfinder-video {
+.viewfinder-video-host {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
-  display: block;
+}
+
+/* html5-qrcode tự chèn thẻ <video> (và có thể vài canvas ẩn) vào bên
+   trong container này với style inline riêng (width tính bằng px, không
+   có object-fit). Ép lại bằng !important để video luôn lấp đầy khung
+   vuông theo kiểu "cover", giống hành vi cũ. Lưu ý: việc hiển thị crop ở
+   đây chỉ là hình ảnh — vùng được QUÉT thực tế vẫn là toàn bộ khung hình
+   gốc từ camera (không bị crop), vì html5-qrcode đọc trực tiếp từ track
+   video, không phải từ những gì đang hiển thị trên màn hình. */
+.viewfinder-video-host video {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  display: block !important;
 }
 
 /* Chỉ lật ngang khi dùng camera trước (giống gương, dễ căn khung hơn).
    Camera sau (thường dùng để quét CCCD) giữ nguyên, không lật, để không
    làm ngược chữ trên thẻ. */
-.viewfinder-video.is-mirrored {
+.viewfinder.is-mirrored .viewfinder-video-host video {
   transform: scaleX(-1);
 }
 
@@ -517,6 +533,27 @@ tr:last-child td {
 .camera-actions {
   display: flex;
   gap: 10px;
+}
+
+.zoom-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 360px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.zoom-control input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.zoom-value {
+  min-width: 34px;
+  text-align: right;
+  font-family: 'IBM Plex Mono', monospace;
 }
 
 .camera-hint {

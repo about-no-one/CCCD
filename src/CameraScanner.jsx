@@ -1,44 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import jsQR from 'jsqr'
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
 import { parseCCCDText } from './lib/parseCCCD'
 import { playBeep } from './lib/beep'
-import { getQRBarcodeDetector } from './lib/barcodeDetector'
 
-const SCAN_INTERVAL_MS = 120
 const DUPLICATE_COOLDOWN_MS = 2500
 const MAX_DEBUG_LOG = 4
 
-// Kích thước vùng quét lý tưởng ở trung tâm (600x600 pixel).
-// Đủ lớn để bao trọn mã QR, đủ nhỏ để jsQR quét siêu tốc mà không làm đơ máy.
-const CROP_SIZE = 600 
+// Tốc độ quét (khung hình xử lý mỗi giây). html5-qrcode mặc định chỉ 2fps
+// nếu không set — quá chậm để cảm giác "siêu nhạy". 12fps đủ mượt mà vẫn
+// nhẹ CPU trên điện thoại tầm trung.
+const SCAN_FPS = 12
 
 function CameraScanner({ active, onDetect }) {
-  const videoRef = useRef(null)
-  const canvasRef = useRef(null)
-  const streamRef = useRef(null)
-  const trackRef = useRef(null)
-  const rafRef = useRef(null)
-  const lastTickTimeRef = useRef(0)
-  const runningRef = useRef(false)
-  const busyRef = useRef(false)
+  // Id DOM ổn định cho container mà html5-qrcode sẽ tự chèn thẻ <video>
+  // vào bên trong. Tạo một lần duy nhất cho vòng đời component.
+  const containerIdRef = useRef(null)
+  if (!containerIdRef.current) {
+    containerIdRef.current = `cccd-camera-${Math.random().toString(36).slice(2)}`
+  }
+
+  const html5QrRef = useRef(null)
   const lastCodeRef = useRef({ text: '', time: 0 })
   const toastTimerRef = useRef(null)
-  const detectorRef = useRef(null)
+  const startTokenRef = useRef(0)
 
-  const [status, setStatus] = useState('idle') 
+  const [status, setStatus] = useState('idle')
   const [errorMsg, setErrorMsg] = useState('')
   const [facingMode, setFacingMode] = useState('environment')
   const [toast, setToast] = useState(null)
   const [torchOn, setTorchOn] = useState(false)
   const [torchSupported, setTorchSupported] = useState(false)
-  const [zoomSupported, setZoomSupported] = useState(false)
-  const [engine, setEngine] = useState('jsqr') 
+  const [zoom, setZoom] = useState(null) // { min, max, step, value } | null
   const [debugLog, setDebugLog] = useState([])
   const [showDebug, setShowDebug] = useState(false)
-
-  if (!canvasRef.current) {
-    canvasRef.current = document.createElement('canvas')
-  }
 
   const showToast = useCallback((message, tone = 'ok') => {
     setToast({ message, tone })
@@ -73,151 +67,122 @@ function CameraScanner({ active, onDetect }) {
     [onDetect, showToast],
   )
 
-  const decodeWithJsQR = useCallback(() => {
-    const video = videoRef.current
-    if (!video || video.readyState < 2 || !video.videoWidth) return
-
-    // TÍNH TOÁN CẮT ẢNH Ở TRUNG TÂM
-    const targetWidth = Math.min(CROP_SIZE, video.videoWidth)
-    const targetHeight = Math.min(CROP_SIZE, video.videoHeight)
-    
-    // Tọa độ x, y để cắt đúng tâm camera
-    const sx = (video.videoWidth - targetWidth) / 2
-    const sy = (video.videoHeight - targetHeight) / 2
-
-    const canvas = canvasRef.current
-    canvas.width = targetWidth
-    canvas.height = targetHeight
-    
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })
-
-    // VẼ ĐÚNG TỶ LỆ 1:1, KHÔNG CO GIÃN 
-    // Giữ nguyên 100% độ sắc nét của các pixel tạo nên mã QR
-    ctx.drawImage(video, sx, sy, targetWidth, targetHeight, 0, 0, targetWidth, targetHeight)
-    const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight)
-
-    const code = jsQR(imageData.data, targetWidth, targetHeight, { inversionAttempts: 'dontInvert' })
-    if (code) handleRawText(code.data)
-  }, [handleRawText])
-
-  const decodeOnce = useCallback(async () => {
-    if (busyRef.current) return
-    busyRef.current = true
-    
+  const readCapabilities = useCallback((html5Qr) => {
     try {
-      const video = videoRef.current
-      if (!video || video.readyState < 2) return
+      const caps = html5Qr.getRunningTrackCameraCapabilities()
 
-      if (detectorRef.current) {
-        try {
-          const barcodes = await detectorRef.current.detect(video)
-          if (barcodes.length > 0) {
-            handleRawText(barcodes[0].rawValue)
-            return
-          }
-        } catch (err) {
-          // Fallback
-        }
+      const torch = caps.torchFeature()
+      setTorchSupported(Boolean(torch?.isSupported?.()))
+
+      const zoomFeature = caps.zoomFeature()
+      if (zoomFeature?.isSupported?.()) {
+        const min = zoomFeature.min()
+        const max = zoomFeature.max()
+        const step = zoomFeature.step() || (max - min) / 20 || 0.1
+        const current = zoomFeature.value() ?? min
+        setZoom({ min, max, step, value: current })
+      } else {
+        setZoom(null)
       }
-      
-      decodeWithJsQR()
-    } finally {
-      busyRef.current = false
+    } catch {
+      setTorchSupported(false)
+      setZoom(null)
     }
-  }, [decodeWithJsQR, handleRawText])
+  }, [])
 
-  const loop = useCallback(
-    (timestamp) => {
-      if (!runningRef.current) return
-      
-      if (timestamp - lastTickTimeRef.current >= SCAN_INTERVAL_MS && !busyRef.current) {
-        lastTickTimeRef.current = timestamp
-        decodeOnce()
+  const stop = useCallback(async () => {
+    const instance = html5QrRef.current
+    html5QrRef.current = null
+    if (instance) {
+      try {
+        if (instance.isScanning) await instance.stop()
+      } catch {
+        // Camera có thể đã bị tắt trước đó (VD: người dùng rời tab) — bỏ qua.
       }
-      
-      rafRef.current = requestAnimationFrame(loop)
-    },
-    [decodeOnce],
-  )
-
-  const stop = useCallback(() => {
-    runningRef.current = false
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current)
-      rafRef.current = null
+      try {
+        instance.clear()
+      } catch {
+        // no-op
+      }
     }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop())
-      streamRef.current = null
-    }
-    trackRef.current = null
     setTorchOn(false)
     setTorchSupported(false)
-    setZoomSupported(false)
+    setZoom(null)
     setStatus('idle')
   }, [])
 
   const start = useCallback(async () => {
+    const myToken = ++startTokenRef.current
     setErrorMsg('')
     setStatus('starting')
+
+    // Đợi container đã render trong DOM (Html5Qrcode yêu cầu element tồn
+    // tại sẵn tại thời điểm khởi tạo).
+    if (!document.getElementById(containerIdRef.current)) {
+      setStatus('error')
+      setErrorMsg('Không tìm thấy vùng hiển thị camera.')
+      return
+    }
+
+    const html5Qr = new Html5Qrcode(containerIdRef.current, {
+      verbose: false,
+      // Ưu tiên BarcodeDetector gốc của trình duyệt khi có (nhạy nhất,
+      // dùng bộ giải mã hệ điều hành), tự động rơi về ZXing nếu không hỗ
+      // trợ (Firefox, nhiều bản Safari...).
+      useBarCodeDetectorIfSupported: true,
+      formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+    })
+    html5QrRef.current = html5Qr
+
     try {
-      detectorRef.current = await getQRBarcodeDetector()
-      setEngine(detectorRef.current ? 'native (Quét toàn màn hình)' : 'jsQR (Quét tâm 600px)')
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30 },
+      await html5Qr.start(
+        { facingMode: { ideal: facingMode } },
+        {
+          fps: SCAN_FPS,
+          // Không set 'qrbox' -> quét TOÀN BỘ khung hình thay vì chỉ một
+          // vùng vuông nhỏ cố định ở giữa. Đây là thay đổi quan trọng
+          // nhất để không còn bắt người dùng phải đưa mã QR chiếm phần
+          // lớn khung hình mới quét được.
+          videoConstraints: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
         },
-        audio: false,
-      })
-      streamRef.current = stream
-      
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        videoRef.current.onloadedmetadata = async () => {
-          await videoRef.current.play()
-          setStatus('running')
-          runningRef.current = true
-          lastTickTimeRef.current = performance.now()
-          rafRef.current = requestAnimationFrame(loop)
+        (decodedText) => handleRawText(decodedText),
+        () => {
+          // Callback này được gọi liên tục mỗi khi 1 khung hình không đọc
+          // được QR — đây là chuyện bình thường (đa số khung hình), nên
+          // không log/hiển thị gì để tránh spam.
+        },
+      )
+
+      if (startTokenRef.current !== myToken) {
+        // Đã có 1 lượt start() mới hơn xảy ra (VD người dùng đổi camera
+        // dồn dập) — dọn dẹp phiên cũ này, không cập nhật state nữa.
+        try {
+          await html5Qr.stop()
+        } catch {
+          /* no-op */
         }
+        return
       }
 
-      const track = stream.getVideoTracks()[0]
-      trackRef.current = track
-      const capabilities = track.getCapabilities?.() || {}
-      
-      const advancedConstraints = []
+      setStatus('running')
+      readCapabilities(html5Qr)
 
-      // 1. Kích hoạt lấy nét tự động liên tục
-      if (capabilities.focusMode?.includes('continuous')) {
-        advancedConstraints.push({ focusMode: 'continuous' })
+      // Bật lấy nét liên tục nếu thiết bị hỗ trợ (không bắt buộc, best-effort).
+      try {
+        await html5Qr.applyVideoConstraints({ advanced: [{ focusMode: 'continuous' }] })
+      } catch {
+        /* thiết bị không hỗ trợ điều khiển focus qua JS — bỏ qua */
       }
-
-      // 2. KÍCH HOẠT HARDWARE ZOOM
-      // Ra lệnh cho thiết bị tự động phóng to phần cứng để thấy rõ QR từ xa
-      if (capabilities.zoom) {
-        setZoomSupported(true)
-        const minZoom = capabilities.zoom.min || 1
-        const maxZoom = capabilities.zoom.max || 2
-        // Thử áp dụng zoom 2.0x (Nếu max của máy nhỏ hơn 2 thì lấy max)
-        const optimalZoom = Math.min(2.0, maxZoom) 
-        advancedConstraints.push({ zoom: optimalZoom })
-      }
-
-      if (advancedConstraints.length > 0) {
-        track.applyConstraints({ advanced: advancedConstraints }).catch(() => {})
-      }
-
-      setTorchSupported(Boolean(capabilities.torch))
     } catch (err) {
+      if (startTokenRef.current !== myToken) return
       setStatus('error')
       setErrorMsg('Không mở được camera. Vui lòng cấp quyền truy cập.')
     }
-  }, [facingMode, loop])
+  }, [facingMode, handleRawText, readCapabilities])
 
   useEffect(() => {
     if (active) {
@@ -225,7 +190,10 @@ function CameraScanner({ active, onDetect }) {
     } else {
       stop()
     }
-    return stop
+    return () => {
+      stop()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, facingMode])
 
   const switchCamera = () => {
@@ -233,26 +201,37 @@ function CameraScanner({ active, onDetect }) {
   }
 
   const toggleTorch = async () => {
-    if (!trackRef.current) return
+    const instance = html5QrRef.current
+    if (!instance) return
     const next = !torchOn
     try {
-      await trackRef.current.applyConstraints({ advanced: [{ torch: next }] })
+      const caps = instance.getRunningTrackCameraCapabilities()
+      await caps.torchFeature().apply(next)
       setTorchOn(next)
     } catch {
       showToast('Thiết bị này không hỗ trợ đèn flash', 'warn')
     }
   }
 
+  const handleZoomChange = async (e) => {
+    const value = Number(e.target.value)
+    setZoom((z) => (z ? { ...z, value } : z))
+    const instance = html5QrRef.current
+    if (!instance) return
+    try {
+      const caps = instance.getRunningTrackCameraCapabilities()
+      await caps.zoomFeature().apply(value)
+    } catch {
+      // Một số thiết bị báo hỗ trợ zoom nhưng apply() thất bại — bỏ qua êm.
+    }
+  }
+
   return (
     <div className="camera-panel">
-      <div className="viewfinder">
-        <video
-          ref={videoRef}
-          className={`viewfinder-video ${facingMode === 'user' ? 'is-mirrored' : ''}`}
-          muted
-          playsInline
-        />
-        {/* Khung hướng dẫn - Hỗ trợ người dùng đưa QR vào đúng vùng quét của jsQR */}
+      <div className={`viewfinder ${facingMode === 'user' ? 'is-mirrored' : ''}`}>
+        <div id={containerIdRef.current} className="viewfinder-video-host" />
+        {/* Khung hướng dẫn - chỉ mang tính trực quan, vùng quét thực tế là
+            TOÀN BỘ khung hình camera, không giới hạn trong khung này. */}
         <div className="viewfinder-frame">
           <span className="corner tl" />
           <span className="corner tr" />
@@ -271,6 +250,7 @@ function CameraScanner({ active, onDetect }) {
         )}
         {toast && <div className={`toast toast-${toast.tone}`}>{toast.message}</div>}
       </div>
+
       <div className="camera-actions">
         <button type="button" className="btn btn-ghost" onClick={switchCamera}>
           Đổi camera
@@ -281,11 +261,30 @@ function CameraScanner({ active, onDetect }) {
           </button>
         )}
       </div>
+
+      {zoom && (
+        <div className="zoom-control">
+          <span className="zoom-label">Zoom</span>
+          <input
+            type="range"
+            min={zoom.min}
+            max={zoom.max}
+            step={zoom.step}
+            value={zoom.value}
+            onChange={handleZoomChange}
+          />
+          <span className="zoom-value">{zoom.value.toFixed(1)}x</span>
+        </div>
+      )}
+
       <p className="camera-hint">
-        Hãy để thẻ cách xa khoảng 15-20cm để camera lấy nét. Hệ thống tự động zoom.
+        Đưa toàn bộ mã QR mặt sau CCCD vào khung hình — hệ thống quét trên
+        toàn bộ khung hình, không cần căn giữa chính xác. Nếu ảnh mờ, hãy
+        giữ camera đứng yên 1-2 giây hoặc dùng thanh zoom để phóng to mã.
         {status === 'running' && (
           <span className="engine-badge">
-            <br/>Zoom tự động: {zoomSupported ? 'Bật' : 'Không hỗ trợ'} | Core: {engine}
+            <br />
+            Bộ giải mã: ZXing / BarcodeDetector · Quét toàn khung hình
           </span>
         )}
       </p>
