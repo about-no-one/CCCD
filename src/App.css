@@ -384,20 +384,31 @@ tr:last-child td {
   background: #10201a;
 }
 
-.viewfinder-video-host {
+.viewfinder-scan-area {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
+  overflow: hidden;
 }
 
-/* html5-qrcode tự chèn thẻ <video> (và có thể vài canvas ẩn) vào bên
-   trong container này với style inline riêng (width tính bằng px, không
-   có object-fit). Ép lại bằng !important để video luôn lấp đầy khung
-   vuông theo kiểu "cover", giống hành vi cũ. Lưu ý: việc hiển thị crop ở
-   đây chỉ là hình ảnh — vùng được QUÉT thực tế vẫn là toàn bộ khung hình
-   gốc từ camera (không bị crop), vì html5-qrcode đọc trực tiếp từ track
-   video, không phải từ những gì đang hiển thị trên màn hình. */
+/* QUAN TRỌNG: html5-qrcode dựng canvas để giải mã đúng bằng kích thước
+   HIỂN THỊ (CSS pixel) của khung video trên màn hình — không phải độ
+   phân giải gốc của camera. Nếu để container này co theo kích thước
+   hiển thị thực tế (~360px trên điện thoại), mỗi khung hình chỉ được
+   giải mã ở ~360×360px dù camera quay 1920×1080, khiến QR nhỏ gần như
+   không thể đọc được qua quét trực tiếp.
+   Giải pháp: cho container này một kích thước LAYOUT cố định lớn
+   (HOST_LAYOUT_SIZE trong CameraScanner.jsx, hiện là 1080px) — html5-qrcode
+   sẽ dựng canvas giải mã ở đúng kích thước đó — rồi dùng CSS transform:
+   scale() để chỉ THU NHỎ PHẦN HIỂN THỊ xuống vừa khung vuông trên màn
+   hình. transform không ảnh hưởng tới layout/clientWidth của phần tử,
+   nên "đánh lừa" được html5-qrcode mà không làm giao diện to lên. */
+.viewfinder-video-host {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+}
+
 .viewfinder-video-host video {
   position: absolute !important;
   inset: 0 !important;

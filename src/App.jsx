@@ -29,6 +29,12 @@ function App() {
     rowsRef.current = rows
   }, [rows])
 
+  // Số file xử lý đồng thời khi quét folder/nhiều file. Khớp với
+  // SCANNER_POOL_SIZE trong qrReader.js (số instance ZXing sẵn sàng song
+  // song) — để tránh các lượt quét phải xếp hàng chờ instance rảnh mà
+  // không tận dụng được lợi ích chạy song song.
+  const UPLOAD_CONCURRENCY = 3
+
   const processFiles = useCallback(async (fileList) => {
     const images = Array.from(fileList).filter(isSupportedImage)
     if (images.length === 0) return
@@ -36,25 +42,38 @@ function App() {
     setProcessing(true)
     setProgress({ done: 0, total: images.length })
 
-    const results = []
-    for (const file of images) {
-      let row
+    const results = new Array(images.length)
+    let doneCount = 0
+
+    const processOne = async (file) => {
       try {
         const text = await decodeQRFromFile(file)
         if (!text) {
-          row = { id: makeId(), fileName: file.name, status: 'no_qr' }
-        } else {
-          const parsed = parseCCCDText(text)
-          row = parsed
-            ? { id: makeId(), fileName: file.name, status: 'ok', ...parsed }
-            : { id: makeId(), fileName: file.name, status: 'not_cccd', raw: text }
+          return { id: makeId(), fileName: file.name, status: 'no_qr' }
         }
+        const parsed = parseCCCDText(text)
+        return parsed
+          ? { id: makeId(), fileName: file.name, status: 'ok', ...parsed }
+          : { id: makeId(), fileName: file.name, status: 'not_cccd', raw: text }
       } catch (err) {
-        row = { id: makeId(), fileName: file.name, status: 'error' }
+        return { id: makeId(), fileName: file.name, status: 'error' }
       }
-      results.push(row)
-      setProgress((p) => ({ ...p, done: p.done + 1 }))
     }
+
+    // Chạy song song với số luồng giới hạn (worker-pool đơn giản): mỗi
+    // "worker" nhận lần lượt các ảnh cách nhau UPLOAD_CONCURRENCY vị trí,
+    // ghi kết quả đúng vị trí gốc trong mảng results để giữ nguyên thứ tự
+    // hiển thị dù ảnh nào xử lý xong trước.
+    const runWorker = async (startIndex) => {
+      for (let i = startIndex; i < images.length; i += UPLOAD_CONCURRENCY) {
+        results[i] = await processOne(images[i])
+        doneCount += 1
+        setProgress((p) => ({ ...p, done: doneCount }))
+      }
+    }
+
+    const workerCount = Math.min(UPLOAD_CONCURRENCY, images.length)
+    await Promise.all(Array.from({ length: workerCount }, (_, w) => runWorker(w)))
 
     // Gộp thêm vào danh sách hiện có thay vì ghi đè, để có thể quét nhiều đợt.
     setRows((prev) => [...prev, ...results])
