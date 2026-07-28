@@ -249,3 +249,80 @@ export function withAdaptiveEmboldenedCopy(imageData) {
   dilateDark(clone, 1)
   return clone
 }
+
+/**
+ * Nhị phân hoá bằng ngưỡng Otsu TOÀN CỤC (khác adaptiveBinarize dùng
+ * ngưỡng CỤC BỘ theo từng block nhỏ). Otsu chọn 1 ngưỡng chung duy nhất
+ * tối ưu tách nền/module dựa trên phân bố histogram sáng-tối của TOÀN
+ * ẢNH.
+ *
+ * Bổ sung cho adaptiveBinarize, không thay thế: với QR CŨ mật độ module
+ * DÀY ĐẶC (nhiều module nhỏ xen kẽ đen/trắng liên tục), block cục bộ của
+ * adaptiveBinarize (~1/20 cạnh ảnh) đôi khi chứa lẫn nhiều module đối
+ * lập nhau trong cùng 1 block nhỏ, khiến "trung bình cục bộ" dùng làm
+ * ngưỡng bị nhiễu ngay tại vùng cần tách rõ nhất. Otsu không phụ thuộc
+ * block, ổn định hơn hẳn trong trường hợp này MIỄN LÀ ánh sáng khá đều
+ * trên toàn vùng QR (thường đúng với ảnh chụp cận cảnh 1 mã QR nhỏ).
+ */
+export function otsuBinarize(imageData) {
+  const { data, width, height } = imageData
+  const size = width * height
+  const gray = new Uint8ClampedArray(size)
+  const histogram = new Uint32Array(256)
+
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    const v = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) | 0
+    gray[p] = v
+    histogram[v]++
+  }
+
+  let sumAll = 0
+  for (let i = 0; i < 256; i++) sumAll += i * histogram[i]
+
+  let sumBackground = 0
+  let weightBackground = 0
+  let maxVariance = -1
+  let threshold = 127
+
+  for (let t = 0; t < 256; t++) {
+    weightBackground += histogram[t]
+    if (weightBackground === 0) continue
+    const weightForeground = size - weightBackground
+    if (weightForeground === 0) break
+
+    sumBackground += t * histogram[t]
+    const meanBackground = sumBackground / weightBackground
+    const meanForeground = (sumAll - sumBackground) / weightForeground
+    const diff = meanBackground - meanForeground
+    const variance = weightBackground * weightForeground * diff * diff
+
+    if (variance > maxVariance) {
+      maxVariance = variance
+      threshold = t
+    }
+  }
+
+  for (let p = 0; p < size; p++) {
+    const v = gray[p] < threshold ? 0 : 255
+    const idx = p * 4
+    data[idx] = v
+    data[idx + 1] = v
+    data[idx + 2] = v
+  }
+
+  return imageData
+}
+
+/**
+ * Tạo bản sao ImageData đã qua "nhị phân hoá Otsu toàn cục + làm đậm".
+ */
+export function withOtsuEmboldenedCopy(imageData) {
+  const clone = new ImageData(
+    new Uint8ClampedArray(imageData.data),
+    imageData.width,
+    imageData.height,
+  )
+  otsuBinarize(clone)
+  dilateDark(clone, 1)
+  return clone
+}

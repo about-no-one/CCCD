@@ -16,9 +16,19 @@
 // toàn bộ ảnh theo lưới ô vuông.
 
 // Kích thước làm việc khi dò — không cần độ phân giải gốc (chỉ để ước
-// lượng VỊ TRÍ tương đối, không đọc dữ liệu ở bước này), giữ nhỏ để dò
+// lượng VỊ TRÍ tương đối, không đọc dữ liệu ở bước này).
+//
+// 900 (giá trị cũ) là đủ cho QR "chiếm diện tích lớn" trong khung hình,
+// nhưng với QR CCCD KIỂU CŨ (module nhỏ, mật độ dày) chụp lẫn trong ảnh
+// gốc độ phân giải cao (4000px+ như ảnh chụp điện thoại đời mới), khi hạ
+// xuống 900px thì vùng chứa QR co lại chỉ còn vài chục pixel -> các module
+// dày đặc dồn lại dưới 1px/module, hoa văn định vị (finder pattern) bị
+// "nhoè mất" và bước dò hoàn toàn không thấy được vị trí QR, dẫn tới bỏ
+// sót dù ảnh gốc thực ra vẫn đủ nét để đọc nếu cắt đúng vùng.
+// Nâng lên 1400 để giữ đủ chi tiết hoa văn định vị cho trường hợp này,
+// vẫn đủ nhỏ để bước dò (quét tuyến tính O(w*h), không tốn kém) chạy
 // nhanh trên toàn ảnh.
-export const LOCATOR_WORKING_SIZE = 900
+export const LOCATOR_WORKING_SIZE = 1400
 
 function checkFinderRatio(counts) {
   const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4]
@@ -216,10 +226,20 @@ export function locateQRRegions(imageData, maxRegions = 3) {
     const cx = c.sumX / c.count
     const cy = c.sumY / c.count
     const avgModuleSize = c.moduleSizeSum / c.count
-    // QR thường 21-45 module mỗi cạnh; chưa biết chính xác nên ước lượng
-    // hào phóng ~18 module mỗi phía tính từ tâm cụm để bao trọn toàn bộ
-    // QR trong đa số trường hợp mà vùng cắt không quá lớn.
-    const half = avgModuleSize * 18
+    // QR CCCD (đặc biệt bản encode đầy đủ text trước đây) thường dùng
+    // VERSION CAO (nhiều module/cạnh hơn hẳn 1 QR "thông thường") để chứa
+    // đủ dữ liệu, khiến module co lại rất nhỏ trong ảnh — nếu ước lượng
+    // bán kính bao quanh quá sát theo module size (từng thử: 18 module
+    // mỗi phía) sẽ CẮT MẤT một phần thân QR (nhất là các module ở xa tâm,
+    // thuộc phía không có hoa văn định vị được xác nhận), khiến bước cắt
+    // + phóng to ở lớp trên đọc phải QR bị THIẾU, luôn thất bại dù đã định
+    // vị đúng khu vực.
+    // Qua kiểm thử trên ảnh CCCD thật (QR version cao, mật độ dày), 18
+    // module là quá sát (luôn hỏng), còn 36 cho kết quả đọc được ngay lần
+    // thử đầu tiên và nhanh — nên tăng hệ số đệm lên 36 để đủ bao trọn QR
+    // mật độ cao mà vẫn không quá rộng đến mức loãng vùng cắt (loãng quá
+    // cũng làm giảm tỉ lệ pixel/module hữu ích sau khi phóng to).
+    const half = avgModuleSize * 36
     const x0 = Math.max(0, cx - half)
     const y0 = Math.max(0, cy - half)
     const x1 = Math.min(width, cx + half)

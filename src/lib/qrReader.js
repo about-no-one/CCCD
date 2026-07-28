@@ -107,7 +107,15 @@ async function tryHtml5Qrcode(file) {
 export async function decodeQRFromFile(file) {
   let bitmap
   try {
-    bitmap = await createImageBitmap(file)
+    // imageOrientation: 'from-image' — tự xoay/lật ảnh theo thẻ EXIF
+    // Orientation (phổ biến ở ảnh chụp bằng điện thoại, đặc biệt iPhone),
+    // GIỐNG cách html5-qrcode (dùng thẻ <img>, luôn tự xoay theo EXIF)
+    // đang thấy ảnh. Nếu không set, một số trình duyệt trả bitmap theo
+    // đúng pixel thô CHƯA xoay -> BarcodeDetector/jsQR và html5-qrcode có
+    // thể "nhìn" 2 hướng ảnh khác nhau cho cùng 1 file, gây kết quả không
+    // nhất quán giữa các lớp giải mã (đọc được ở lớp này nhưng lại không
+    // ở lớp kia dù thử trên cùng ảnh).
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
   } catch {
     throw new Error('Không đọc được ảnh (định dạng có thể không được trình duyệt hỗ trợ)')
   }

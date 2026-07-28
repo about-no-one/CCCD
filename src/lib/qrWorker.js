@@ -11,7 +11,9 @@ import { decodeHeavyLayers } from './qrDecodeCore'
 self.onmessage = async (event) => {
   const { id, file } = event.data
   try {
-    const bitmap = await createImageBitmap(file)
+    // Xem giải thích 'from-image' trong qrReader.js — giữ nhất quán giữa
+    // main thread và Worker để cùng 1 file luôn được đọc theo đúng hướng.
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
     let result = null
     try {
       result = decodeHeavyLayers(bitmap, bitmap.width, bitmap.height)
