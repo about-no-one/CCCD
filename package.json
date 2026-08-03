@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@zxing/library": "^0.21.3",
     "html5-qrcode": "^2.3.8",
     "jsqr": "^1.4.0",
     "react": "^18.3.1",

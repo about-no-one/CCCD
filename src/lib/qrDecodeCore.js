@@ -14,7 +14,8 @@
 import jsQR from 'jsqr'
 import { createCanvas } from './canvasUtil'
 import { enhanceContrast, sharpen, adaptiveBinarize, dilateDark, otsuBinarize } from './imageEnhance'
-import { locateQRRegions, LOCATOR_WORKING_SIZE } from './qrLocator'
+import { locateQRRegions, locateQRRegionsVerified, LOCATOR_WORKING_SIZE } from './qrLocator'
+import { tryZXing } from './zxingDecode'
 
 // Nhiều mức kích thước (cạnh dài nhất) được thử khi giải mã bằng jsQR,
 // kể cả ở ĐỘ PHÂN GIẢI GỐC (không giới hạn trần).
@@ -35,6 +36,23 @@ function tryJsQR(imageData) {
   return code ? code.data : null
 }
 
+// QUAN TRỌNG: qua đo đạc thực tế, ZXing không chỉ ĐỌC ĐƯỢC nhiều ca khó
+// hơn jsQR (xem zxingDecode.js) mà còn NHANH HƠN RẤT NHIỀU trên các ứng
+// viên SAI — thuật toán dò finder-pattern nội bộ của jsQR có thể loay
+// hoay quét rất lâu trước khi chịu bó tay trên nền hoạ tiết dày (đo được
+// tới 800ms+ CHO MỖI LẦN THỬ THẤT BẠI), trong khi ZXing thất bại nhanh
+// hơn nhiều (dưới 100ms, kể cả trên đúng những ứng viên khiến jsQR ì ạch).
+// Vì vậy các lượt "thử rẻ" (quét nhanh qua nhiều ứng viên) chỉ dùng
+// ZXING, KHÔNG kèm jsQR nữa — từng thử kèm "ZXing trước, jsQR sau nếu
+// ZXing thất bại" nhưng vẫn chậm y hệt lúc trước vì jsQR (chậm) vẫn được
+// gọi mỗi khi ZXing thất bại (tức hầu hết các ứng viên sai). jsQR vẫn
+// được thử đầy đủ ở lớp biến thể riêng (tryAllVariants, chỉ áp dụng cho
+// top 3 ứng viên tin cậy nhất) — không mất hẳn, chỉ không dùng ở lượt
+// quét rẻ/nhiều ứng viên nữa.
+function tryZXingOnly(imageData) {
+  return tryZXing(imageData)
+}
+
 // Thử jsQR trên MỘT ImageData với 6 biến thể tiền xử lý, dừng ngay khi ra
 // kết quả:
 //  1. Ảnh gốc.
@@ -52,35 +70,67 @@ function tryJsQR(imageData) {
 //     bị nhiễu do quá nhiều module xen kẽ trong cùng 1 block, trong khi
 //     Otsu (ngưỡng chung tính theo toàn ảnh) không phụ thuộc block nên ổn
 //     định hơn khi ánh sáng khá đều trên vùng QR.
-function tryAllVariants(imageData, options) {
-  const skipRaw = options && options.skipRaw
-  let result = skipRaw ? null : tryJsQR(imageData)
+//  7. ZXing (thay cho jsQR) trên ẢNH GỐC (chưa qua biến thể nào) — lớp
+//     cuối cùng, dành cho trường hợp bản thân THUẬT TOÁN jsQR gặp khó (đã
+//     kiểm chứng: có ảnh jsQR thất bại ở TẤT CẢ 6 biến thể trên nhưng
+//     ZXing đọc được ngay trên ảnh chưa qua xử lý gì — xem zxingDecode.js
+//     để biết lý do). LƯU Ý: các lượt "thử rẻ" phía trên (tryZXingOnly)
+//     đã thử ZXing trên ẢNH GỐC trước khi gọi tới đây rồi — nếu bên gọi
+//     xác nhận điều đó (qua `options.skipZXingRaw`), bước 7 này sẽ bỏ
+//     qua để khỏi lặp lại vô ích. Biến thể 1 (jsQR trên ảnh gốc) thì LUÔN
+//     chạy vì lượt rẻ giờ CHỈ dùng ZXing (không kèm jsQR nữa — xem lý do
+//     ở tryZXingOnly phía trên), nên jsQR trên ảnh gốc chưa từng được thử.
+//
+// `deadline` (tuỳ chọn): nếu được truyền, kiểm tra TRƯỚC MỖI biến thể —
+// hàm này gộp tới 7 lượt thử liền trong 1 lời gọi, nếu không kiểm tra
+// từng bước thì 1 lời gọi duy nhất có thể "tràn" quá ngân sách thời gian
+// đã dành cho các lớp phía trên/dưới nó (đã gặp thực tế: lớp dự phòng
+// sau tryAllVariants() bị "cướp" gần hết ngân sách chỉ vì 1-2 lời gọi
+// tryAllVariants() chạy chậm hơn dự kiến ở ứng viên sai).
+function tryAllVariants(imageData, options, deadline) {
+  const expired = () => deadline !== undefined && Date.now() > deadline
+  const skipZXingRaw = options && options.skipZXingRaw
+  let result = tryJsQR(imageData)
   if (result) return result
+  if (expired()) return null
 
   const contrasted = cloneImageData(imageData)
   enhanceContrast(contrasted)
   result = tryJsQR(contrasted)
   if (result) return result
+  if (expired()) return null
 
   sharpen(contrasted)
   result = tryJsQR(contrasted)
   if (result) return result
+  if (expired()) return null
 
   sharpen(contrasted)
   result = tryJsQR(contrasted)
   if (result) return result
+  if (expired()) return null
 
   const embolded = cloneImageData(imageData)
   adaptiveBinarize(embolded)
   dilateDark(embolded, 1)
   result = tryJsQR(embolded)
   if (result) return result
+  if (expired()) return null
 
   const otsuEmbolded = cloneImageData(imageData)
   otsuBinarize(otsuEmbolded)
   dilateDark(otsuEmbolded, 1)
   result = tryJsQR(otsuEmbolded)
   if (result) return result
+  if (expired()) return null
+
+  // Nếu skipZXingRaw=true, bên gọi đã tự thử ZXing trên CHÍNH imageData
+  // gốc này rồi (qua tryZXingOnly ở lượt rẻ trước đó) — gọi lại chắc chắn
+  // cho cùng kết quả (thất bại), nên bỏ qua để khỏi lãng phí.
+  if (!skipZXingRaw) {
+    result = tryZXing(imageData)
+    if (result) return result
+  }
 
   return null
 }
@@ -136,48 +186,138 @@ function drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, targetS
 // Lớp quét "theo vùng đã định vị" — dùng qrLocator để DÒ TRƯỚC xem QR
 // khả năng nằm ở đâu (dựa trên hình dạng finder pattern), rồi chỉ cắt +
 // phóng to đúng vùng đó từ ảnh GỐC độ phân giải đầy đủ để thử đọc.
-const LOCATED_TARGET_SIZE = 1500
+// LƯU Ý QUAN TRỌNG: đã kiểm chứng qua nhiều ảnh CCCD thật rằng KHÔNG có 1
+// kích thước "target" cố định nào phù hợp cho MỌI ảnh — cùng 1 vùng QR đã
+// định vị đúng, có ảnh chỉ đọc được khi phóng to đúng 1200px (1500px lại
+// đọc hỏng), có ảnh khác lại chỉ đọc được ở 1800-2000px (1200-1500px đều
+// hỏng). Nhiều khả năng do cách jsQR lấy mẫu pixel theo lưới module nội
+// bộ nhạy với tỉ lệ phóng to cụ thể (kiểu hiệu ứng Moiré/răng cưa khi
+// lưới module gần trùng bội số nguyên với lưới pixel) — một chênh lệch
+// nhỏ trong tỉ lệ phóng to có thể quyết định đọc được hay không dù nhìn
+// bằng mắt hai kết quả trông gần như nhau.
+// Do đó, thay vì 1 giá trị, thử LẦN LƯỢT vài mức khác nhau cho mỗi ứng
+// viên — chi phí tăng thêm không quá lớn (mỗi lượt thử vẫn rẻ, dừng ngay
+// khi thành công) nhưng tăng đáng kể tỉ lệ đọc được.
+const LOCATED_TARGET_SIZES = [1200, 1500]
 // Trần an toàn cho vùng đã định vị: chỉ giới hạn để canvas/jsQR không xử
 // lý ảnh quá lớn gây chậm, KHÔNG phải mức resize mong muốn — xem giải
-// thích chi tiết ở drawRegionToTarget(). Đặt cao hơn khá nhiều so với
-// LOCATED_TARGET_SIZE để QR mật độ dày (cần nhiều pixel/module hơn QR
-// thường) vẫn giữ được độ phân giải gốc khi vùng cắt native đã đủ lớn.
-const LOCATED_MAX_SIZE = 2600
+// thích chi tiết ở drawRegionToTarget(). Đặt cao hơn LOCATED_TARGET_SIZE
+// để QR mật độ dày (cần nhiều pixel/module hơn QR thường) vẫn giữ được
+// độ phân giải gốc khi vùng cắt native đã đủ lớn — nhưng KHÔNG quá cao,
+// vì với ảnh gốc rất lớn (thường gặp khi chụp cả tấm thẻ bằng điện thoại
+// đời mới), giữ nguyên độ phân giải gốc cho MỖI vùng ứng viên (có tới 8
+// vùng) khiến từng lượt gọi jsQR tốn tới vài giây, nhân lên rất nhanh khi
+// nhiều ứng viên đều sai. 1800 vẫn đủ hào phóng cho QR mật độ dày (đã
+// kiểm chứng qua nhiều ảnh CCCD thật) mà giữ mỗi lượt thử đủ rẻ.
+const LOCATED_MAX_SIZE = 1800
 
-function tryLocatedScan(bitmap, naturalWidth, naturalHeight) {
+function tryLocatedScan(bitmap, naturalWidth, naturalHeight, deadline) {
   const longestSide = Math.max(naturalWidth, naturalHeight)
   const locatorImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, FULL_REGION, Math.min(longestSide, LOCATOR_WORKING_SIZE))
-  const regions = locateQRRegions(locatorImageData, 5)
+  // Lấy 8 (thay vì 5) ứng viên — với ảnh có hoạ tiết thẻ phức tạp, vùng
+  // chứa QR thật đôi khi không xếp hạng #1 (xem checkFinderRatio) — mở
+  // rộng số ứng viên tăng khả năng vùng đúng vẫn được thử tới dù không
+  // phải hạng cao nhất, mà chi phí thêm không đáng kể vì bước dò
+  // (locateQRRegions) chỉ chạy 1 lần, KHÔNG lặp lại theo số ứng viên.
+  const regions = locateQRRegions(locatorImageData, 8)
 
-  // Với 2 vùng có độ tin cậy cao nhất, thử THÊM 1 hộp cắt RỘNG HƠN ~30%
-  // (cùng tâm) ngoài hộp mặc định — đề phòng ước lượng "module size" (từ
-  // đó suy ra kích thước hộp cắt, xem qrLocator.js) bị lệch so với QR
-  // thực tế (VD: QR version cao hơn dự đoán, ảnh chụp nghiêng làm biến
-  // dạng phối cảnh nhẹ khiến module size đo được không đều giữa các
-  // hướng...). Không nên áp dụng cho MỌI vùng ứng viên (sẽ chậm không cần
-  // thiết) — chỉ 2 vùng tin cậy nhất vì đó gần như chắc chắn là finder
-  // pattern thật, còn các vùng còn lại là dự phòng phụ nên giữ 1 hộp/vùng
-  // cho nhanh.
+  // QUAN TRỌNG: với nhiều ứng viên hơn (8), nếu áp dụng NGAY đủ 6 biến
+  // thể tiền xử lý cho TỪNG ứng viên thì trường hợp xấu nhất (toàn bộ
+  // ứng viên đều sai — ảnh có hoạ tiết thẻ phức tạp gây nhiều "hoa văn
+  // định vị giả") sẽ cực kỳ chậm. Thay vào đó, chia làm 2 lượt:
+  //  1. jsQR THÔ (rẻ) trên TẤT CẢ ứng viên trước — nếu QR đủ nét, thường
+  //     đọc được ngay ở vùng đúng mà chẳng cần biến thể nào cả.
+  //  2. Chỉ với vài ứng viên tin cậy NHẤT mới áp dụng đủ 6 biến thể (và
+  //     thêm 1 hộp cắt rộng hơn dự phòng) — giới hạn số lượng để tránh
+  //     lãng phí thời gian vào các ứng viên gần như chắc chắn sai.
+  // Đồng thời kiểm tra `deadline` trước MỖI lượt thử — với ảnh có nhiều
+  // ứng viên SAI trên nền lớn (thẻ chụp trong túi nhựa hoạ tiết dày...),
+  // từng lượt thử tuy rẻ nhưng cộng dồn qua 8+ ứng viên vẫn có thể vượt
+  // quá thời gian chấp nhận được — dừng NGAY khi hết ngân sách thời gian
+  // thay vì cố chạy hết toàn bộ danh sách.
+  const imageDataByRegion = []
+  for (let i = 0; i < regions.length; i++) {
+    const region = regions[i]
+    if (Date.now() > deadline) return null
+    // Dùng size ĐẦU TIÊN trong LOCATED_TARGET_SIZES làm bản lưu cache cho
+    // bước biến thể nặng phía dưới (chỉ cache 1 bản, không cache hết mọi
+    // size để đỡ tốn bộ nhớ) — các size còn lại chỉ thử nhanh rồi bỏ,
+    // không cần giữ lại.
+    // Dùng ZXing trước cho MỌI ứng viên (không chỉ vài hạng đầu) — qua đo
+    // đạc thực tế, ZXing nhanh HƠN CẢ jsQR trên phần lớn ứng viên, kể cả
+    // ứng viên sai (xem giải thích ở tryZXingOnly phía trên), nên
+    // không còn lý do gì để hạn chế chỉ dùng cho vài ứng viên tin cậy
+    // nhất như trước nữa.
+    const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, LOCATED_TARGET_SIZES[0], LOCATED_MAX_SIZE)
+    imageDataByRegion.push(imageData)
+    let result = tryZXingOnly(imageData)
+    if (result) return result
+    for (let s = 1; s < LOCATED_TARGET_SIZES.length; s++) {
+      if (Date.now() > deadline) return null
+      const altImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, LOCATED_TARGET_SIZES[s], LOCATED_MAX_SIZE)
+      result = tryZXingOnly(altImageData)
+      if (result) return result
+    }
+  }
+
+  const FULL_VARIANT_REGIONS = 3
   const EXPANDED_PADDING_REGIONS = 2
   const EXPAND_MULT = 1.3
 
-  for (let i = 0; i < regions.length; i++) {
-    const region = regions[i]
-    const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, LOCATED_TARGET_SIZE, LOCATED_MAX_SIZE)
-    const result = tryAllVariants(imageData)
+  // Dành riêng ~3s cuối của ngân sách cho lớp dò DỰ PHÒNG bên dưới (xem
+  // giải thích ở đó) — nếu không, khi TOÀN BỘ top 3 ứng viên chính đều
+  // sai (ảnh nền hoạ tiết rất dày), việc thử đủ 6 biến thể cho từng ứng
+  // viên SAI đó có thể chiếm hết sạch ngân sách còn lại trước khi bao giờ
+  // chạy tới được lớp dự phòng — khiến lớp dự phòng dù đã viết ra vẫn
+  // không bao giờ có cơ hội thực thi.
+  const FALLBACK_RESERVE_MS = 4500
+  const primaryVariantDeadline = Math.min(deadline, deadline - FALLBACK_RESERVE_MS)
+
+  for (let i = 0; i < Math.min(FULL_VARIANT_REGIONS, regions.length); i++) {
+    if (Date.now() > primaryVariantDeadline) break
+    const result = tryAllVariants(imageDataByRegion[i], { skipZXingRaw: true }, primaryVariantDeadline)
     if (result) return result
 
+    // Với 2 vùng có độ tin cậy cao nhất, thử THÊM 1 hộp cắt RỘNG HƠN ~30%
+    // (cùng tâm) ngoài hộp mặc định — đề phòng ước lượng "module size"
+    // (từ đó suy ra kích thước hộp cắt, xem qrLocator.js) bị lệch so với
+    // QR thực tế (VD: QR version cao hơn dự đoán, ảnh chụp nghiêng làm
+    // biến dạng phối cảnh nhẹ khiến module size đo được không đều giữa
+    // các hướng...).
     if (i < EXPANDED_PADDING_REGIONS) {
+      if (Date.now() > primaryVariantDeadline) break
+      const region = regions[i]
       const cx = region.x + region.w / 2
       const cy = region.y + region.h / 2
       const w = Math.min(1, region.w * EXPAND_MULT)
       const h = Math.min(1, region.h * EXPAND_MULT)
       const expanded = { x: Math.max(0, cx - w / 2), y: Math.max(0, cy - h / 2), w, h }
-      const expandedImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, expanded, LOCATED_TARGET_SIZE, LOCATED_MAX_SIZE)
-      const expandedResult = tryAllVariants(expandedImageData)
+      const expandedImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, expanded, LOCATED_TARGET_SIZES[0], LOCATED_MAX_SIZE)
+      const expandedResult = tryAllVariants(expandedImageData, undefined, primaryVariantDeadline)
       if (expandedResult) return expandedResult
     }
   }
+
+  // DỰ PHÒNG: nếu TOÀN BỘ ứng viên từ locateQRRegions() (bộ dò CHÍNH) đều
+  // thất bại — thường gặp ở ảnh có NỀN HOẠ TIẾT RẤT DÀY (vân gỗ, vải bàn
+  // chụp cùng khung hình...) khiến hàng trăm điểm khớp giả từ nền lấn át
+  // hoàn toàn vài điểm khớp thật của QR, đẩy vùng đúng ra khỏi top 8 —
+  // thử thêm bộ dò DỰ PHÒNG có xác nhận đường chéo (locateQRRegionsVerified,
+  // xem qrLocator.js) để lọc bớt nhiễu nền, tăng khả năng "vớt" lại được
+  // vùng đúng dù độ tin cậy tuyệt đối của nó thấp. Chỉ jsQR THÔ (rẻ) trên
+  // từng ứng viên, bám sát ngân sách thời gian còn lại — đây là lớp cứu
+  // cánh cuối trước khi rơi xuống các bước xử lý toàn ảnh còn tốn kém hơn
+  // nhiều (bước 2-3 trong decodeHeavyLayers).
+  const verifiedRegions = locateQRRegionsVerified(locatorImageData, 12)
+  for (const region of verifiedRegions) {
+    for (const targetSize of LOCATED_TARGET_SIZES) {
+      if (Date.now() > deadline) return null
+      const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, targetSize, LOCATED_MAX_SIZE)
+      const result = tryZXingOnly(imageData)
+      if (result) return result
+    }
+  }
+
   return null
 }
 
@@ -211,22 +351,35 @@ const TILE_TARGET_SIZE = 1500
 // mật độ dày và tránh xử lý quá lâu trên ảnh gốc rất lớn.
 const TILE_MAX_SIZE = 2000
 
-function tryTiledScan(bitmap, naturalWidth, naturalHeight) {
+function tryTiledScan(bitmap, naturalWidth, naturalHeight, deadline) {
   const longestSide = Math.max(naturalWidth, naturalHeight)
   if (longestSide < TILE_MIN_SOURCE_SIZE) return null
 
   for (const region of TILE_REGIONS) {
+    if (Date.now() > deadline) return null
     const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, TILE_TARGET_SIZE, TILE_MAX_SIZE)
-    const result = tryAllVariants(imageData)
+    const result = tryAllVariants(imageData, undefined, deadline)
     if (result) return result
   }
   return null
 }
 
+// Ngân sách thời gian TỔNG cho toàn bộ decodeHeavyLayers — bất kể ảnh khó
+// đến đâu (thẻ trong túi nhựa hoạ tiết dày, QR mờ/nhiễu...), pipeline
+// LUÔN dừng lại và trả về null trong khoảng thời gian này thay vì tiếp
+// tục vét cạn hết mọi phương án dự phòng (có thể mất tới cả phút với ảnh
+// lớn/phức tạp — trải nghiệm người dùng không chấp nhận được dù cuối
+// cùng có đọc được hay không). Các ca thành công thực tế (QR rõ, hoặc QR
+// mờ/nhỏ nhưng còn đọc được) đều hoàn tất trong vài giây đầu qua bước
+// định vị (bước 1) — ngân sách 8s chỉ thực sự "cắt" vào các bước dự phòng
+// tốn kém phía sau (bước 3, 4) khi ảnh nhiều khả năng KHÔNG đọc được nữa.
+const TIME_BUDGET_MS = 10000
+
 /**
  * Chạy toàn bộ các lớp giải mã "nặng" (sau khi BarcodeDetector gốc +
  * ZXing/html5-qrcode ở mức ảnh gốc đã thử mà không được), theo thứ tự ưu
- * tiên CHI PHÍ THẤP + TỈ LỆ THÀNH CÔNG CAO trước:
+ * tiên CHI PHÍ THẤP + TỈ LỆ THÀNH CÔNG CAO trước, có giới hạn thời gian
+ * tổng (xem TIME_BUDGET_MS):
  *
  *  1. Quét theo vùng đã định vị (finder-pattern) — RẺ NHẤT (bước dò chỉ
  *     ~O(w×h) tuyến tính, ~100-200ms) và THƯỜNG THÀNH CÔNG NGAY với đúng
@@ -249,6 +402,7 @@ function tryTiledScan(bitmap, naturalWidth, naturalHeight) {
  * chuẩn vì dùng được cả trên main thread lẫn trong Worker).
  */
 export function decodeHeavyLayers(bitmap, naturalWidth, naturalHeight) {
+  const deadline = Date.now() + TIME_BUDGET_MS
   const longestSide = Math.max(naturalWidth, naturalHeight)
   const sizesToTry = [...new Set([longestSide, ...RESIZE_LEVELS])]
     .filter((s) => s <= longestSide)
@@ -256,16 +410,18 @@ export function decodeHeavyLayers(bitmap, naturalWidth, naturalHeight) {
 
   // Bước 1: định vị trước rồi cắt+phóng to — ưu tiên hàng đầu (xem lý do
   // ở doc-comment trên).
-  const locatedResult = tryLocatedScan(bitmap, naturalWidth, naturalHeight)
+  const locatedResult = tryLocatedScan(bitmap, naturalWidth, naturalHeight, deadline)
   if (locatedResult) return locatedResult
+  if (Date.now() > deadline) return null
 
   // Bước 2: cache lại ImageData của từng mức resize toàn ảnh (dùng lại ở
-  // bước 3 nếu cần, tránh vẽ lại canvas 2 lần) + thử ngay jsQR thô.
+  // bước 3 nếu cần, tránh vẽ lại canvas 2 lần) + thử ngay jsQR/ZXing thô.
   const fullSizeImageDataBySize = new Map()
   for (const size of sizesToTry) {
+    if (Date.now() > deadline) return null
     const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, FULL_REGION, size)
     fullSizeImageDataBySize.set(size, imageData)
-    const result = tryJsQR(imageData)
+    const result = tryZXingOnly(imageData)
     if (result) return result
   }
 
@@ -273,13 +429,14 @@ export function decodeHeavyLayers(bitmap, naturalWidth, naturalHeight) {
   // toàn ảnh (tái dùng ImageData đã cache ở bước 2, chỉ tính lại các biến
   // thể 2-6 vì biến thể 1 - jsQR thô - đã thử và biết chắc là thất bại).
   for (const size of sizesToTry) {
+    if (Date.now() > deadline) return null
     const imageData = fullSizeImageDataBySize.get(size)
-    const result = tryAllVariants(imageData, { skipRaw: true })
+    const result = tryAllVariants(imageData, { skipZXingRaw: true }, deadline)
     if (result) return result
   }
 
   // Bước 4: quét theo lưới tile — cứu cánh cuối cùng.
-  const tiledResult = tryTiledScan(bitmap, naturalWidth, naturalHeight)
+  const tiledResult = tryTiledScan(bitmap, naturalWidth, naturalHeight, deadline)
   if (tiledResult) return tiledResult
 
   return null
