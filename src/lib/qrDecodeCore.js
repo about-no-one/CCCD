@@ -260,9 +260,50 @@ function tryLocatedScan(bitmap, naturalWidth, naturalHeight, deadline) {
     }
   }
 
+  // Lượt "mở rộng hộp cắt" RẺ (chỉ ZXing, không kèm 6 biến thể jsQR) trên
+  // NHIỀU ứng viên chính — đề phòng tâm cụm ước lượng (centroid) bị LỆCH
+  // khỏi tâm QR thật (rất hay gặp trên ảnh nền hoạ tiết dày: hộp cắt mặc
+  // định TRÙNG MỘT PHẦN QR thật nhưng không đủ giữa/đủ rộng để đọc được).
+  // Qua kiểm thử trên nhiều ảnh CCCD thật, mức mở rộng "vừa đủ" để vớt
+  // lại các trường hợp này KHÔNG CỐ ĐỊNH — có ảnh cần phóng thêm 1.6 lần,
+  // có ảnh cần 2 lần, có ảnh cần 3 lần, thậm chí KHÔNG ĐƠN ĐIỆU (thử 2x
+  // thành công nhưng 2.5x lại thất bại) — giống hiện tượng nhạy cảm tỉ lệ
+  // lấy mẫu đã gặp ở nơi khác trong file này. Vì không có 1 giá trị nào
+  // đáng tin cậy, thử LẦN LƯỢT vài mức khác nhau. Chỉ dùng ZXing (rẻ,
+  // không kèm 6 biến thể jsQR) nên có thể thử nhiều mức × nhiều ứng viên
+  // mà vẫn đủ nhanh.
+  const EXPAND_MULTS = [1.6, 2.2, 3]
+  const EXPAND_CANDIDATE_REGIONS = regions.length
+  for (let i = 0; i < EXPAND_CANDIDATE_REGIONS; i++) {
+    const region = regions[i]
+    const cx = region.x + region.w / 2
+    const cy = region.y + region.h / 2
+    for (const mult of EXPAND_MULTS) {
+      if (Date.now() > deadline) return null
+      const w = Math.min(1, region.w * mult)
+      const h = Math.min(1, region.h * mult)
+      const expanded = { x: Math.max(0, cx - w / 2), y: Math.max(0, cy - h / 2), w, h }
+      const expandedImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, expanded, LOCATED_TARGET_SIZES[0], LOCATED_MAX_SIZE)
+      const result = tryZXingOnly(expandedImageData)
+      if (result) return result
+    }
+  }
+
+  // Lưới tile RẺ (chỉ ZXing) phủ đều toàn ảnh — xem giải thích chi tiết ở
+  // CHEAP_TILE_REGIONS phía dưới. Đặt Ở ĐÂY (trước lớp biến thể đầy đủ
+  // tốn kém, sau các lượt dựa vào finder-pattern đã có) vì đây là phương
+  // án "không phụ thuộc kết quả dò" duy nhất còn lại mà vẫn đủ RẺ để thử
+  // trước khi phải trả giá đắt hơn nhiều cho tryAllVariants.
+  for (const region of CHEAP_TILE_REGIONS) {
+    for (const cheapTileSize of CHEAP_TILE_TARGET_SIZES) {
+      if (Date.now() > deadline) return null
+      const imageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, region, cheapTileSize, LOCATED_MAX_SIZE)
+      const result = tryZXingOnly(imageData)
+      if (result) return result
+    }
+  }
+
   const FULL_VARIANT_REGIONS = 3
-  const EXPANDED_PADDING_REGIONS = 2
-  const EXPAND_MULT = 1.3
 
   // Dành riêng ~3s cuối của ngân sách cho lớp dò DỰ PHÒNG bên dưới (xem
   // giải thích ở đó) — nếu không, khi TOÀN BỘ top 3 ứng viên chính đều
@@ -277,25 +318,6 @@ function tryLocatedScan(bitmap, naturalWidth, naturalHeight, deadline) {
     if (Date.now() > primaryVariantDeadline) break
     const result = tryAllVariants(imageDataByRegion[i], { skipZXingRaw: true }, primaryVariantDeadline)
     if (result) return result
-
-    // Với 2 vùng có độ tin cậy cao nhất, thử THÊM 1 hộp cắt RỘNG HƠN ~30%
-    // (cùng tâm) ngoài hộp mặc định — đề phòng ước lượng "module size"
-    // (từ đó suy ra kích thước hộp cắt, xem qrLocator.js) bị lệch so với
-    // QR thực tế (VD: QR version cao hơn dự đoán, ảnh chụp nghiêng làm
-    // biến dạng phối cảnh nhẹ khiến module size đo được không đều giữa
-    // các hướng...).
-    if (i < EXPANDED_PADDING_REGIONS) {
-      if (Date.now() > primaryVariantDeadline) break
-      const region = regions[i]
-      const cx = region.x + region.w / 2
-      const cy = region.y + region.h / 2
-      const w = Math.min(1, region.w * EXPAND_MULT)
-      const h = Math.min(1, region.h * EXPAND_MULT)
-      const expanded = { x: Math.max(0, cx - w / 2), y: Math.max(0, cy - h / 2), w, h }
-      const expandedImageData = drawRegionToTarget(bitmap, naturalWidth, naturalHeight, expanded, LOCATED_TARGET_SIZES[0], LOCATED_MAX_SIZE)
-      const expandedResult = tryAllVariants(expandedImageData, undefined, primaryVariantDeadline)
-      if (expandedResult) return expandedResult
-    }
   }
 
   // DỰ PHÒNG: nếu TOÀN BỘ ứng viên từ locateQRRegions() (bộ dò CHÍNH) đều
@@ -350,6 +372,19 @@ const TILE_TARGET_SIZE = 1500
 // bước định vị hoàn toàn thất bại), cần cân bằng giữa giữ chi tiết cho QR
 // mật độ dày và tránh xử lý quá lâu trên ảnh gốc rất lớn.
 const TILE_MAX_SIZE = 2000
+
+// Lưới tile NHỎ HƠN, RẺ HƠN (chỉ ZXing, không kèm 6 biến thể jsQR) — bổ
+// sung cho locateQRRegions()/locateQRRegionsVerified() ở trên. Qua kiểm
+// thử trên ảnh CCCD thật, có trường hợp tâm cụm ước lượng của CẢ HAI bộ
+// dò đều lệch quá xa khỏi QR thật (không mở rộng hộp cắt nào — kể cả
+// EXPAND_MULTS ở trên — chạm tới được), trong khi 1 lưới tile phủ đều cả
+// ảnh (không phụ thuộc kết quả dò finder-pattern) lại tìm ra ngay. Dùng
+// tile 28% (thay vì 50% như TILE_REGIONS ở dưới, vốn quá loãng cho QR nhỏ
+// nằm lọt thỏm trong ảnh lớn) + chỉ ZXing (rẻ) nên có thể quét dày mà vẫn
+// đủ nhanh, đặt TRƯỚC lớp biến thể đầy đủ (tốn kém hơn nhiều) trong
+// tryLocatedScan.
+const CHEAP_TILE_REGIONS = generateTileGrid(0.28, 0.14)
+const CHEAP_TILE_TARGET_SIZES = [1200, 1500]
 
 function tryTiledScan(bitmap, naturalWidth, naturalHeight, deadline) {
   const longestSide = Math.max(naturalWidth, naturalHeight)

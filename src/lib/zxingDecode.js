@@ -21,7 +21,16 @@
 // tích hợp sâu vào toàn bộ pipeline nhiều lớp hiện có, thay hẳn rủi ro
 // hồi quy cao hơn nhiều so với lợi ích. Chiến lược an toàn hơn: thử jsQR
 // trước (rẻ), chỉ gọi ZXing khi jsQR đã thất bại trên đúng ảnh đó.
-import { RGBLuminanceSource, BinaryBitmap, HybridBinarizer, QRCodeReader, DecodeHintType, NotFoundException } from '@zxing/library'
+import {
+  RGBLuminanceSource,
+  BinaryBitmap,
+  HybridBinarizer,
+  QRCodeReader,
+  DecodeHintType,
+  NotFoundException,
+  ChecksumException,
+  FormatException,
+} from '@zxing/library'
 
 let cachedReader = null
 function getReader() {
@@ -54,16 +63,19 @@ export function tryZXing(imageData) {
     const result = getReader().decode(bitmap, new Map([[DecodeHintType.TRY_HARDER, true]]))
     return result.getText()
   } catch (err) {
-    // NotFoundException/ChecksumException/FormatException đều là các
-    // trường hợp "không đọc được" bình thường (không phải lỗi hệ thống)
-    // — ZXing dùng exception để báo hiệu điều này thay vì trả về null,
-    // nên phải nuốt lỗi ở đây. Chỉ log cảnh báo nếu KHÔNG phải
-    // NotFoundException (tức có thể là lỗi thực sự đáng chú ý), tránh
-    // spam console với hàng chục "not found" bình thường trong quá trình
-    // thử nhiều vùng/kích thước khác nhau.
-    if (!(err instanceof NotFoundException)) {
+    // NotFoundException (không thấy dấu hiệu QR nào)/ChecksumException
+    // (thấy hình dạng giống QR nhưng dữ liệu không qua được kiểm tra sửa
+    // lỗi Reed-Solomon — thường do vùng cắt SAI, tình cờ giống QR)/
+    // FormatException (đọc được vùng dữ liệu nhưng sai định dạng phiên
+    // bản/mode) — CẢ BA đều là kết quả "không đọc được" bình thường
+    // trong quá trình thử nhiều vùng/kích thước khác nhau (ZXing dùng
+    // exception để báo hiệu thay vì trả về null), không phải lỗi hệ
+    // thống — im lặng nuốt lỗi, không log để tránh spam console. Chỉ log
+    // cảnh báo nếu là loại lỗi KHÁC (có thể là lỗi thực sự đáng chú ý,
+    // ví dụ lỗi lập trình khi build dữ liệu đầu vào cho ZXing).
+    if (!(err instanceof NotFoundException) && !(err instanceof ChecksumException) && !(err instanceof FormatException)) {
       // eslint-disable-next-line no-console
-      console.warn('ZXing decode error (không phải "not found" thông thường):', err)
+      console.warn('ZXing decode error (không phải lỗi "không đọc được" thông thường):', err)
     }
     return null
   }
