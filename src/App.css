@@ -680,3 +680,24 @@ tr:last-child td {
   background: var(--error-tint);
   color: var(--error);
 }
+
+/* ---------- Footer liên hệ hỗ trợ ---------- */
+
+.app-footer {
+  margin-top: 48px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.app-footer a {
+  color: var(--ink-soft);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.app-footer a:hover {
+  color: var(--primary);
+}

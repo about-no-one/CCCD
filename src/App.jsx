@@ -361,6 +361,11 @@ function App() {
           )}
         </section>
       )}
+
+      <footer className="app-footer">
+        Cần hỗ trợ? Liên hệ:{' '}
+        <a href="mailto:mrchaunh@gmail.com">mrchaunh@gmail.com</a>
+      </footer>
     </div>
   )
 }
